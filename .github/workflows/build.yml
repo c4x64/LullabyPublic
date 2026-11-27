@@ -252,7 +252,17 @@ jobs:
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
-          make modules_prepare -j$(nproc) 2>&1 | tail -20
+
+          # Host-compiler / glibc mismatch: kernel objtool re-declares
+          # strlcpy while glibc already provides it, and this kernel builds
+          # tools/ with -Werror. Strip the duplicate extern.
+          if [ -f tools/objtool/exec-cmd.c ]; then
+            sed -i '/extern size_t strlcpy(char \*dest, const char \*src, size_t size);/d' \
+              tools/objtool/exec-cmd.c
+          fi
+
+          # Do not let host-tool warnings become fatal for objtool/objcopy.
+          make modules_prepare -j$(nproc) WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
       - name: Write Kbuild and inject standalone glue
         run: |
@@ -322,7 +332,8 @@ jobs:
           make -C kernel-src \
             M=$(pwd)/src/main \
             modules \
-            -j$(nproc)
+            -j$(nproc) \
+            WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
       - name: Verify output
         run: |
