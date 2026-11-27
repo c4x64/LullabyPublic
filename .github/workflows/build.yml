@@ -4,18 +4,171 @@ on:
   workflow_dispatch:
     inputs:
       kernel_version:
-        description: "Kernel version to build against"
+        description: "Exact kernel version (e.g. 4.14.186)"
         required: true
         type: choice
         options:
-          - "4.14"
-          - "4.19"
-          - "5.4"
-          - "5.10"
-          - "5.15"
-          - "6.1"
-          - "6.6"
-          - "6.12"
+          # ── 3.18 · Snapdragon 625 / 630 / 636 / 660 era ──────────────
+          - "3.18.14"
+          - "3.18.31"
+          - "3.18.35"
+          - "3.18.48"
+          - "3.18.71"
+          - "3.18.91"
+          - "3.18.102"
+          - "3.18.120"
+          - "3.18.140"
+
+          # ── 4.4 · Snapdragon 820 / 821 / 835 · Exynos 8890/8895 ──────
+          - "4.4.21"
+          - "4.4.78"
+          - "4.4.83"
+          - "4.4.100"
+          - "4.4.110"
+          - "4.4.117"
+          - "4.4.124"
+          - "4.4.142"
+          - "4.4.153"
+          - "4.4.167"
+          - "4.4.177"
+          - "4.4.192"
+          - "4.4.210"
+          - "4.4.228"
+          - "4.4.240"
+          - "4.4.260"
+          - "4.4.302"
+
+          # ── 4.9 · Snapdragon 845 · Exynos 9810 · Kirin 970 ───────────
+          - "4.9.96"
+          - "4.9.111"
+          - "4.9.117"
+          - "4.9.140"
+          - "4.9.148"
+          - "4.9.168"
+          - "4.9.186"
+          - "4.9.198"
+          - "4.9.210"
+          - "4.9.237"
+          - "4.9.253"
+          - "4.9.277"
+          - "4.9.290"
+          - "4.9.307"
+          - "4.9.316"
+          - "4.9.337"
+
+          # ── 4.14 · Snapdragon 855/865 · Exynos 9820 · Kirin 980/990 ──
+          - "4.14.42"
+          - "4.14.83"
+          - "4.14.117"
+          - "4.14.141"
+          - "4.14.150"
+          - "4.14.157"
+          - "4.14.168"
+          - "4.14.180"
+          - "4.14.186"
+          - "4.14.190"
+          - "4.14.202"
+          - "4.14.221"
+          - "4.14.258"
+          - "4.14.277"
+          - "4.14.290"
+          - "4.14.302"
+          - "4.14.315"
+          - "4.14.336"
+
+          # ── 4.19 · Snapdragon 870/888 · MT6893 · Exynos 2100 partial ─
+          - "4.19.81"
+          - "4.19.107"
+          - "4.19.113"
+          - "4.19.127"
+          - "4.19.140"
+          - "4.19.157"
+          - "4.19.177"
+          - "4.19.191"
+          - "4.19.208"
+          - "4.19.232"
+          - "4.19.256"
+          - "4.19.277"
+          - "4.19.290"
+          - "4.19.307"
+          - "4.19.314"
+
+          # ── 5.4 · Snapdragon 888 · Exynos 2100 · Tensor G1 (Pixel 6) ─
+          - "5.4.61"
+          - "5.4.86"
+          - "5.4.101"
+          - "5.4.110"
+          - "5.4.142"
+          - "5.4.147"
+          - "5.4.165"
+          - "5.4.179"
+          - "5.4.192"
+          - "5.4.210"
+          - "5.4.228"
+          - "5.4.247"
+          - "5.4.260"
+          - "5.4.276"
+
+          # ── 5.10 · SD 8 Gen1 · Tensor G2 (Pixel 7) · GKI baseline ───
+          - "5.10.43"
+          - "5.10.66"
+          - "5.10.81"
+          - "5.10.101"
+          - "5.10.107"
+          - "5.10.117"
+          - "5.10.136"
+          - "5.10.149"
+          - "5.10.157"
+          - "5.10.168"
+          - "5.10.177"
+          - "5.10.185"
+          - "5.10.198"
+          - "5.10.209"
+          - "5.10.218"
+
+          # ── 5.15 · SD 8 Gen2 · Tensor G3 (Pixel 8) ───────────────────
+          - "5.15.41"
+          - "5.15.61"
+          - "5.15.74"
+          - "5.15.86"
+          - "5.15.94"
+          - "5.15.104"
+          - "5.15.110"
+          - "5.15.123"
+          - "5.15.131"
+          - "5.15.137"
+          - "5.15.148"
+          - "5.15.153"
+          - "5.15.160"
+
+          # ── 6.1 · SD 8 Gen3 · Tensor G4 (Pixel 9) ────────────────────
+          - "6.1.21"
+          - "6.1.25"
+          - "6.1.33"
+          - "6.1.38"
+          - "6.1.43"
+          - "6.1.50"
+          - "6.1.57"
+          - "6.1.63"
+          - "6.1.68"
+          - "6.1.75"
+          - "6.1.80"
+          - "6.1.86"
+          - "6.1.92"
+
+          # ── 6.6 · SD 8 Elite · emerging GKI ──────────────────────────
+          - "6.6.2"
+          - "6.6.7"
+          - "6.6.13"
+          - "6.6.17"
+          - "6.6.21"
+          - "6.6.25"
+          - "6.6.30"
+          - "6.6.32"
+
+          # ── 6.12 · bleeding edge ──────────────────────────────────────
+          - "6.12.1"
+          - "6.12.3"
 
 jobs:
   build:
@@ -45,33 +198,34 @@ jobs:
             rsync \
             kmod
 
-      - name: Resolve full kernel version
+      - name: Resolve kernel series
         id: resolve
         run: |
-          BRANCH=${{ github.event.inputs.kernel_version }}
+          FULL="${{ github.event.inputs.kernel_version }}"
+          MAJOR=$(echo $FULL | cut -d. -f1)
+          MINOR=$(echo $FULL | cut -d. -f2)
+          SERIES="${MAJOR}.${MINOR}"
 
-          case "$BRANCH" in
-            4.14) FULL="4.14.336" ;;
-            4.19) FULL="4.19.314" ;;
-            5.4)  FULL="5.4.276"  ;;
-            5.10) FULL="5.10.218" ;;
-            5.15) FULL="5.15.160" ;;
-            6.1)  FULL="6.1.92"   ;;
-            6.6)  FULL="6.6.32"   ;;
-            6.12) FULL="6.12.3"   ;;
+          echo "full=$FULL"     >> $GITHUB_OUTPUT
+          echo "major=$MAJOR"   >> $GITHUB_OUTPUT
+          echo "series=$SERIES" >> $GITHUB_OUTPUT
+
+          # 3.18 and 4.4 tarballs live under v4.x on kernel.org
+          case "$SERIES" in
+            3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
+            5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
+            6.1|6.6|6.12)            KORG_DIR="v6.x" ;;
+            *)                       KORG_DIR="v${MAJOR}.x" ;;
           esac
-
-          echo "full=$FULL" >> $GITHUB_OUTPUT
-          echo "Resolved $BRANCH → $FULL"
+          echo "korg_dir=$KORG_DIR" >> $GITHUB_OUTPUT
+          echo "Resolved: $FULL (dir: $KORG_DIR)"
 
       - name: Download kernel source
         run: |
-          FULL=${{ steps.resolve.outputs.full }}
-          MAJOR=$(echo $FULL | cut -d. -f1)
-          MINOR=$(echo $FULL | cut -d. -f2)
+          FULL="${{ steps.resolve.outputs.full }}"
+          DIR="${{ steps.resolve.outputs.korg_dir }}"
+          URL="https://cdn.kernel.org/pub/linux/kernel/${DIR}/linux-${FULL}.tar.xz"
 
-          # kernels >= 5.10 → longterm naming differs
-          URL="https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${FULL}.tar.xz"
           echo "Fetching $URL"
           wget -q --show-progress "$URL" -O kernel.tar.xz
           tar -xf kernel.tar.xz
@@ -80,22 +234,18 @@ jobs:
       - name: Generate minimal build config
         run: |
           cd kernel-src
-
-          # Start from defconfig then strip to what the module needs
           make defconfig
 
-          # Ensure module support and required subsystems are on
-          scripts/config --enable CONFIG_MODULES
-          scripts/config --enable CONFIG_MODULE_UNLOAD
-          scripts/config --enable CONFIG_KALLSYMS
-          scripts/config --enable CONFIG_PROC_FS
-          scripts/config --enable CONFIG_MMU
-          scripts/config --enable CONFIG_HIGHMEM
-          scripts/config --enable CONFIG_VMALLOC_START_SET || true
-
-          # Disable signing requirement so the .ko loads unsigned
+          scripts/config --enable  CONFIG_MODULES
+          scripts/config --enable  CONFIG_MODULE_UNLOAD
+          scripts/config --enable  CONFIG_KALLSYMS
+          scripts/config --enable  CONFIG_PROC_FS
+          scripts/config --enable  CONFIG_MMU
+          scripts/config --enable  CONFIG_HIGHMEM
           scripts/config --disable CONFIG_MODULE_SIG
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
+          # pahole/BTF not available on all old branches — suppress
+          scripts/config --disable CONFIG_DEBUG_INFO_BTF 2>/dev/null || true
 
           make olddefconfig
 
@@ -104,21 +254,13 @@ jobs:
           cd kernel-src
           make modules_prepare -j$(nproc) 2>&1 | tail -20
 
-      - name: Write Kbuild Makefile
+      - name: Write Kbuild and inject standalone glue
         run: |
-          KVER=${{ github.event.inputs.kernel_version }}
-          KSRC="$(pwd)/kernel-src"
-
-          # The .c lives in src/main/ — we build it as a standalone .ko
-          # (master.ko stub) that calls lullaby_init/lullaby_exit itself.
           cat > src/main/Kbuild <<'KBUILD'
           ccflags-y := -DLULLABY_STANDALONE
-
           obj-m := lullaby.o
           KBUILD
 
-          # Inject a minimal module_init / module_exit when building standalone
-          # so make modules produces a loadable .ko without master.ko.
           cat >> src/main/lullaby.c <<'PATCH'
 
           /* ----- Standalone module glue (CI build only) ----- */
@@ -191,6 +333,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lullaby-ko-kernel-${{ github.event.inputs.kernel_version }}
+          name: lullaby-ko-${{ github.event.inputs.kernel_version }}
           path: src/main/lullaby.ko
           retention-days: 30
