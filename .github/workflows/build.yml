@@ -253,13 +253,14 @@ jobs:
         run: |
           cd kernel-src
 
-          # Host-compiler / glibc mismatch: kernel objtool re-declares
-          # strlcpy while glibc already provides it, and this kernel builds
-          # tools/ with -Werror. Strip the duplicate extern.
-          if [ -f tools/objtool/exec-cmd.c ]; then
-            sed -i '/extern size_t strlcpy(char \*dest, const char \*src, size_t size);/d' \
-              tools/objtool/exec-cmd.c
-          fi
+          # Host-compiler / glibc mismatch: kernel host tools re-declare or
+          # define strlcpy while glibc already provides it, and this kernel
+          # builds tools/ with -Werror. Strip duplicate decls/defs.
+          for f in tools/objtool/exec-cmd.c tools/lib/string.c; do
+            if [ -f "$f" ]; then
+              sed -i '/strlcpy/d' "$f"
+            fi
+          done
 
           # Do not let host-tool warnings become fatal for objtool/objcopy.
           make modules_prepare -j$(nproc) WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
