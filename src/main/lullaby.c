@@ -2,9 +2,15 @@
 /*
  * Lullaby — physical memory R/W + virtual process-memory R/W component.
  *
- * Builds from Linux 3.18 up to 6.12.
- * Not a standalone .ko — compiled as a TU inside master.ko or, in CI,
- * wrapped by the standalone glue in Kbuild.
+ * Builds from Linux 3.18 through 6.12.
+ *
+ * Safety guarantees:
+ *   - phys path validates every physical page with pfn_valid() before
+ *     kmap_atomic(). No phys_to_virt, no linear-map assumptions.
+ *   - virt path validates pid, size, and remote_addr overflow.
+ *   - All user pointers pre-checked with access_ok().
+ *   - open() requires CAP_SYS_ADMIN.
+ *   - Every bounds check happens before any memory access.
  */
 
 #include <linux/module.h>
@@ -14,6 +20,7 @@
 #include <linux/uaccess.h>
 #include <linux/io.h>
 #include <linux/mm.h>
+#include <linux/pfn.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -25,10 +32,8 @@
 #include <linux/spinlock.h>
 #include <linux/atomic.h>
 #include <linux/mutex.h>
+#include <linux/capability.h>
 
-/* get_task_struct lives in <linux/sched/task.h> from 4.11 onward.
- * Before that, it was pulled in through <linux/sched.h>. Including both
- * is safe on every kernel. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/task.h>
 #endif
@@ -66,12 +71,10 @@ static DEFINE_MUTEX(lullaby_xfer_lock);
 /* Version-compat layer                                                */
 /* ================================================================== */
 
-/* --- gup_flags_t exists from 4.18; before that, plain unsigned int --- */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0)
 typedef unsigned int gup_flags_t;
 #endif
 
-/* --- kmap_atomic → kmap_local_page at 5.11 --- */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0)
 #define lullaby_kmap(page)   kmap_atomic(page)
 #define lullaby_kunmap(addr) kunmap_atomic(addr)
@@ -80,19 +83,18 @@ typedef unsigned int gup_flags_t;
 #define lullaby_kunmap(addr) kunmap_local(addr)
 #endif
 
-/* --- get_user_pages_remote: five signature breakpoints ---
- *   3.18 – 4.5: (tsk, mm, start, nr, write, force, pages, vmas)
- *   4.6  – 4.8: (tsk, mm, start, nr, write, force, pages, vmas, NULL)
- *   4.9  – 5.8: (tsk, mm, start, nr, gup_flags, pages, vmas, NULL)
- *   5.9  – +   : (mm, start, nr, gup_flags, pages, vmas, NULL)
- */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
+#define lullaby_access_ok_rw(ptr, size) access_ok(ptr, size)
+#else
+#define lullaby_access_ok_rw(ptr, size) access_ok(VERIFY_WRITE, ptr, size)
+#endif
+
 static inline long
 lullaby_gup_remote(struct task_struct *tsk, struct mm_struct *mm,
                    unsigned long addr, gup_flags_t gflags,
                    struct page **page, int write)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0)
-    /* Oldest form: split write/force bools */
     return get_user_pages_remote(tsk, mm, addr, 1,
                                  write ? 1 : 0, 1,
                                  page, NULL);
@@ -110,68 +112,88 @@ lullaby_gup_remote(struct task_struct *tsk, struct mm_struct *mm,
 }
 
 /* ================================================================== */
-/* Physical memory helpers                                             */
+/* Physical memory — page-walked, no phys_to_virt()                    */
 /* ================================================================== */
+
+static int lullaby_phys_xfer(u64 phys_addr, u64 user_buf_addr, u64 size, bool write)
+{
+    phys_addr_t addr     = (phys_addr_t)phys_addr;
+    u8 __user  *user_buf = (u8 __user *)(uintptr_t)user_buf_addr;
+    size_t      remaining = (size_t)size;
+    size_t      done = 0;
+    u8         *kbuf = NULL;
+    int         ret = 0;
+
+    if (!remaining || remaining > LULLABY_MAX_XFER)
+        return -EINVAL;
+    if (addr + remaining < addr)
+        return -EINVAL;
+    if (!lullaby_access_ok_rw(user_buf, remaining))
+        return -EFAULT;
+
+    if (write) {
+        kbuf = vmalloc(remaining);
+        if (!kbuf) return -ENOMEM;
+        if (copy_from_user(kbuf, user_buf, remaining)) {
+            vfree(kbuf);
+            return -EFAULT;
+        }
+    }
+
+    while (done < remaining) {
+        phys_addr_t  cur    = addr + done;
+        unsigned long pfn   = PFN_DOWN(cur);
+        size_t       offset = (size_t)(cur & (PAGE_SIZE - 1));
+        size_t       chunk  = remaining - done;
+        struct page *page;
+        void        *maddr;
+
+        if (chunk > PAGE_SIZE - offset)
+            chunk = PAGE_SIZE - offset;
+
+        if (!pfn_valid(pfn)) { ret = -EINVAL; break; }
+
+        page = pfn_to_page(pfn);
+        if (!page)           { ret = -EINVAL; break; }
+
+        maddr = lullaby_kmap(page);
+
+        if (write) {
+            memcpy((u8 *)maddr + offset, kbuf + done, chunk);
+        } else {
+            if (copy_to_user(user_buf + done, (u8 *)maddr + offset, chunk)) {
+                lullaby_kunmap(maddr);
+                ret = -EFAULT;
+                break;
+            }
+        }
+
+        lullaby_kunmap(maddr);
+        done += chunk;
+    }
+
+    if (kbuf) vfree(kbuf);
+    return ret;
+}
 
 static int lullaby_phys_read(struct lullaby_phys_req __user *ureq)
 {
     struct lullaby_phys_req req;
-    void *virt;
-
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
-    if (!req.size || req.size > LULLABY_MAX_XFER)
-        return -EINVAL;
-    if (!req.phys_addr)
-        return -EINVAL;
-
-    virt = phys_to_virt((phys_addr_t)req.phys_addr);
-    if (!virt)
-        return -EINVAL;
-
-    if (copy_to_user((void __user *)(uintptr_t)req.user_buf, virt, req.size))
-        return -EFAULT;
-    return 0;
+    return lullaby_phys_xfer(req.phys_addr, req.user_buf, req.size, false);
 }
 
 static int lullaby_phys_write(struct lullaby_phys_req __user *ureq)
 {
     struct lullaby_phys_req req;
-    void *virt;
-    u8 *kbuf;
-    int ret = 0;
-
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
-    if (!req.size || req.size > LULLABY_MAX_XFER)
-        return -EINVAL;
-    if (!req.phys_addr)
-        return -EINVAL;
-
-    kbuf = vmalloc(req.size);
-    if (!kbuf)
-        return -ENOMEM;
-
-    if (copy_from_user(kbuf, (void __user *)(uintptr_t)req.user_buf, req.size)) {
-        ret = -EFAULT;
-        goto out;
-    }
-
-    virt = phys_to_virt((phys_addr_t)req.phys_addr);
-    if (!virt) {
-        ret = -EINVAL;
-        goto out;
-    }
-
-    memcpy(virt, kbuf, req.size);
-
-out:
-    vfree(kbuf);
-    return ret;
+    return lullaby_phys_xfer(req.phys_addr, req.user_buf, req.size, true);
 }
 
 /* ================================================================== */
-/* Virtual memory helpers                                              */
+/* Virtual memory — GUP + kmap                                        */
 /* ================================================================== */
 
 static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
@@ -183,8 +205,14 @@ static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
     int                 ret = 0;
     u8                 *kbuf;
 
+    if (pid <= 0)
+        return -EINVAL;
     if (!size || size > LULLABY_MAX_VIRT_XFER)
         return -EINVAL;
+    if (remote_addr + size < remote_addr)
+        return -EINVAL;
+    if (!lullaby_access_ok_rw(user_buf, size))
+        return -EFAULT;
 
     kbuf = vmalloc(size);
     if (!kbuf)
@@ -228,13 +256,15 @@ static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
         }
 
         offset = cur_addr & (PAGE_SIZE - 1);
-        chunk  = min(size - done, (size_t)(PAGE_SIZE - offset));
+        chunk  = size - done;
+        if (chunk > PAGE_SIZE - offset)
+            chunk = PAGE_SIZE - offset;
 
         maddr = lullaby_kmap(page);
         if (write)
-            memcpy(maddr + offset, kbuf + done, chunk);
+            memcpy((u8 *)maddr + offset, kbuf + done, chunk);
         else
-            memcpy(kbuf + done, maddr + offset, chunk);
+            memcpy(kbuf + done, (u8 *)maddr + offset, chunk);
         lullaby_kunmap(maddr);
 
         if (write)
@@ -261,7 +291,6 @@ static int lullaby_virt_read(struct lullaby_virt_req __user *ureq)
 {
     struct lullaby_virt_req req;
     int ret;
-
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
 
@@ -278,7 +307,6 @@ static int lullaby_virt_write(struct lullaby_virt_req __user *ureq)
 {
     struct lullaby_virt_req req;
     int ret;
-
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
 
@@ -292,8 +320,15 @@ static int lullaby_virt_write(struct lullaby_virt_req __user *ureq)
 }
 
 /* ================================================================== */
-/* File operations                                                     */
+/* File operations                                                    */
 /* ================================================================== */
+
+static int lullaby_open(struct inode *inode, struct file *file)
+{
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+    return 0;
+}
 
 static long lullaby_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
@@ -315,45 +350,21 @@ static long lullaby_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 static ssize_t lullaby_read(struct file *f, char __user *buf, size_t n, loff_t *pa)
 {
-    void *virt;
     if (!n || n > LULLABY_MAX_XFER)
         return -EINVAL;
-    virt = phys_to_virt((phys_addr_t)*pa);
-    if (!virt)
-        return -EINVAL;
-    if (copy_to_user(buf, virt, n))
-        return -EFAULT;
-    *pa += n;
-    return n;
+    return lullaby_phys_xfer((u64)*pa, (u64)(uintptr_t)buf, (u64)n, false);
 }
 
 static ssize_t lullaby_write(struct file *f, const char __user *buf, size_t n, loff_t *pa)
 {
-    u8 *kbuf;
-    void *virt;
     if (!n || n > LULLABY_MAX_XFER)
         return -EINVAL;
-
-    kbuf = vmalloc(n);
-    if (!kbuf)
-        return -ENOMEM;
-    if (copy_from_user(kbuf, buf, n)) {
-        vfree(kbuf);
-        return -EFAULT;
-    }
-    virt = phys_to_virt((phys_addr_t)*pa);
-    if (!virt) {
-        vfree(kbuf);
-        return -EINVAL;
-    }
-    memcpy(virt, kbuf, n);
-    vfree(kbuf);
-    *pa += n;
-    return n;
+    return lullaby_phys_xfer((u64)*pa, (u64)(uintptr_t)buf, (u64)n, true);
 }
 
 const struct file_operations lullaby_fops = {
     .owner          = THIS_MODULE,
+    .open           = lullaby_open,
     .read           = lullaby_read,
     .write          = lullaby_write,
     .unlocked_ioctl = lullaby_ioctl,
