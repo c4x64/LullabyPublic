@@ -148,8 +148,18 @@ on:
           - "6.6.32"
           - "6.12.1"
           - "6.12.3"
+      local_version:
+        description: "Optional: local version suffix (e.g. -27270957)"
+        required: false
+        default: ""
+        type: string
+      enable_modversions:
+        description: "Enable CONFIG_MODVERSIONS (needed if device vermagic has 'modversions')"
+        required: false
+        default: false
+        type: boolean
       custom_vermagic:
-        description: "Optional: custom vermagic string (must be <= stock length)"
+        description: "Optional: expected vermagic for verification (not a patch)"
         required: false
         default: ""
         type: string
@@ -226,9 +236,24 @@ jobs:
           scripts/config --enable  CONFIG_HIGHMEM
           scripts/config --disable CONFIG_MODULE_SIG
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
-          scripts/config --disable CONFIG_MODVERSIONS
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
           scripts/config --disable CONFIG_STACK_VALIDATION
+
+          # ── VERMAGIC controls ──
+          LV="${{ github.event.inputs.local_version }}"
+          if [ -n "$LV" ]; then
+            scripts/config --set-str CONFIG_LOCALVERSION "$LV"
+            echo "CONFIG_LOCALVERSION set to: $LV"
+          fi
+
+          MODV="${{ github.event.inputs.enable_modversions }}"
+          if [ "$MODV" = "true" ]; then
+            scripts/config --enable CONFIG_MODVERSIONS
+            echo "CONFIG_MODVERSIONS enabled"
+          else
+            scripts/config --disable CONFIG_MODVERSIONS
+            echo "CONFIG_MODVERSIONS disabled"
+          fi
 
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE olddefconfig
 
@@ -323,57 +348,26 @@ jobs:
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
-      - name: Patch vermagic (optional)
-        if: ${{ github.event.inputs.custom_vermagic != '' }}
+      - name: Verify vermagic against expected
         run: |
-          set -e
           KO=src/main/lullaby.ko
-          NEW_VM="${{ github.event.inputs.custom_vermagic }}"
-
           test -f "$KO" || { echo "ERROR: $KO missing"; exit 1; }
 
-          ORIG=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
-          echo "Original vermagic: $ORIG"
-          echo "Requested vermagic: $NEW_VM"
+          ACTUAL=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
+          echo "Actual vermagic:   $ACTUAL"
 
-          ORIG_LEN=${#ORIG}
-          NEW_LEN=${#NEW_VM}
-
-          if [ "$NEW_LEN" -gt "$ORIG_LEN" ]; then
-            echo "ERROR: new vermagic is longer than original ($NEW_LEN > $ORIG_LEN)"
-            echo "objcopy cannot extend the .modinfo string; shorten it."
-            exit 1
+          EXPECTED="${{ github.event.inputs.custom_vermagic }}"
+          if [ -n "$EXPECTED" ]; then
+            echo "Expected vermagic: $EXPECTED"
+            if [ "$ACTUAL" != "$EXPECTED" ]; then
+              echo "WARNING: vermagic does not match expected string."
+              echo "If you need an exact match, set local_version and enable_modversions inputs, then rebuild."
+            else
+              echo "Vermagic matches expected string."
+            fi
+          else
+            echo "No expected vermagic provided; skipping comparison."
           fi
-
-          # Build a null-padded replacement so the .modinfo section size is preserved
-          PADDED="$NEW_VM"
-          while [ ${#PADDED} -lt "$ORIG_LEN" ]; do PADDED="${PADDED}x"; done
-          # Now replace the padding with nulls using a small python helper
-          python3 - <<PYEOF
-          import struct
-
-          ko_path = "$KO"
-          old = b"$ORIG"
-          new = b"$NEW_VM"
-          pad_len = len(old) - len(new)
-          if pad_len < 0:
-              raise SystemExit("new vermagic longer than old")
-
-          with open(ko_path, "r+b") as f:
-              data = f.read()
-              idx = data.find(old)
-              if idx < 0:
-                  raise SystemExit("vermagic string not found in .ko")
-              # Overwrite with new + null padding
-              replaced = new + b"\x00" * pad_len
-              data = data[:idx] + replaced + data[idx + len(old):]
-              f.seek(0)
-              f.write(data)
-          print(f"Patched vermagic at offset 0x{idx:x}: {old!r} -> {new!r}")
-          PYEOF
-
-          VERIFY=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
-          echo "Patched vermagic: $VERIFY"
 
       - name: Verify output
         run: |
