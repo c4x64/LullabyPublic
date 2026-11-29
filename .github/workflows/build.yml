@@ -253,22 +253,27 @@ jobs:
           scripts/config --disable CONFIG_DEBUG_INFO_BTF 2>/dev/null || true
 
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE olddefconfig
-
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
 
-          # Fix strlcpy glibc clash (glibc 2.38+ ships strlcpy)
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
 
-          # objtool must exist before out-of-tree module builds on 4.14+
-          make -C tools/objtool -j$(nproc) WERROR=0 2>&1 | tail -10
+          # objtool: invoke the top-level tools target so it links properly
+          make -C tools objtool -j$(nproc) WERROR=0 2>&1 | tail -20
+
+          # If the binary still isn't there, try the subdirectory target explicitly
+          if [ ! -x tools/objtool/objtool ]; then
+            echo "objtool not linked via tools/, retrying with explicit target"
+            make -C tools/objtool objtool -j$(nproc) WERROR=0 2>&1 | tail -20
+          fi
 
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
           if [ ! -x tools/objtool/objtool ]; then
-            echo "ERROR: objtool missing after build"
+            echo "ERROR: objtool missing after both attempts"
+            ls -la tools/objtool/ | head -30
             exit 1
           fi
           echo "objtool OK"
