@@ -58,7 +58,10 @@ jobs:
             kernel-src
           cd kernel-src
           echo "HEAD: $(git rev-parse --short HEAD)"
-          ls arch/arm64/configs/ | head -20
+          echo "--- available defconfigs ---"
+          ls arch/arm64/configs/ | head -30
+          echo "--- any vendor toolchain references ---"
+          grep -rn "toolchain/clang" Makefile 2>/dev/null | head -5 || true
 
       - name: Download kernel.org source
         if: ${{ github.event.inputs.source == 'kernel.org' }}
@@ -87,6 +90,27 @@ jobs:
             echo "Patched objtool Makefile for ARCH=$(ARCH)"
           fi
 
+      # ── FIX: strip hardcoded toolchain path from the Samsung tree ──
+      - name: Neutralize Samsung toolchain hardcodes
+        if: ${{ github.event.inputs.source == 'samsung-f22' }}
+        run: |
+          cd kernel-src
+          # The F22 tree references ./toolchain/clang/.../bin/clang; replace with system clang
+          if grep -rn "toolchain/clang" Makefile 2>/dev/null; then
+            echo "Found hardcoded toolchain, patching..."
+            sed -i 's|\./toolchain/clang/host/linux-x86/clang-r383902/bin/|/usr/bin/|g' Makefile || true
+          fi
+          # Some trees put the reference in scripts/ or build.config
+          for f in scripts/Makefile.kasan scripts/Makefile.ubsan build.config.common build.config.aarch64 build.config.mtk.aarch64; do
+            if [ -f "$f" ] && grep -q "toolchain/clang" "$f" 2>/dev/null; then
+              sed -i 's|\./toolchain/clang/host/linux-x86/clang-r383902/bin/|/usr/bin/|g' "$f" || true
+            fi
+          done
+          # Confirm no more references
+          if grep -rn "toolchain/clang/host" . --include="Makefile*" --include="*.mk" 2>/dev/null | head -5; then
+            echo "WARN: remaining hardcodes, forcing via CC env at build time"
+          fi
+
       - name: Generate build config
         run: |
           cd kernel-src
@@ -99,7 +123,11 @@ jobs:
             DEFCONFIG="defconfig"
           fi
           echo "Using defconfig: $DEFCONFIG"
-          make ARCH=arm64 $DEFCONFIG
+
+          # Use system clang for config phase too
+          make ARCH=arm64 \
+            CC=clang LD=ld.lld \
+            $DEFCONFIG
 
           scripts/config --enable  CONFIG_MODULES
           scripts/config --enable  CONFIG_MODULE_UNLOAD
@@ -111,7 +139,6 @@ jobs:
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
           scripts/config --disable CONFIG_STACK_VALIDATION
-          # ── FIX: disable compat vDSO so the build doesn't demand a 32-bit toolchain ──
           scripts/config --disable CONFIG_COMPAT_VDSO
 
           LV="${{ github.event.inputs.local_version }}"
@@ -123,7 +150,10 @@ jobs:
           else
             scripts/config --disable CONFIG_MODVERSIONS
           fi
-          make ARCH=arm64 olddefconfig
+
+          make ARCH=arm64 \
+            CC=clang LD=ld.lld \
+            olddefconfig
 
       - name: Build kernel headers (modules_prepare)
         run: |
@@ -132,9 +162,7 @@ jobs:
           export HOSTCXX=clang++
           export HOSTLD=ld.lld
           export HOSTLDFLAGS="-fuse-ld=lld"
-          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
-          # ── FIX: force new libelf API names so -Werror doesn't trip on deprecation ──
-          export OBJTOOL_CFLAGS="-DLIBELF_USE_DEPRECATED"
+          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error -DLIBELF_USE_DEPRECATED"
 
           if [ -d tools/objtool ]; then
             echo "Building objtool..."
@@ -143,8 +171,11 @@ jobs:
           fi
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf \
             modules_prepare -j$(nproc) \
-            WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
+            WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -30
 
       - name: Write Kbuild and inject standalone glue
         run: |
@@ -219,6 +250,9 @@ jobs:
           set -x
           make -C kernel-src \
             ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf \
             M=$(pwd)/src/main \
             modules \
             -j$(nproc) \
