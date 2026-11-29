@@ -3,171 +3,39 @@ name: Build Lullaby LKM
 on:
   workflow_dispatch:
     inputs:
-      kernel_version:
-        description: "Exact kernel version (e.g. 5.10.107)"
+      source:
+        description: "Kernel source"
         required: true
         type: choice
         options:
-          - "3.18.14"
-          - "3.18.31"
-          - "3.18.35"
-          - "3.18.48"
-          - "3.18.71"
-          - "3.18.91"
-          - "3.18.102"
-          - "3.18.120"
-          - "3.18.140"
-          - "4.4.21"
-          - "4.4.78"
-          - "4.4.83"
-          - "4.4.100"
-          - "4.4.110"
-          - "4.4.117"
-          - "4.4.124"
-          - "4.4.142"
-          - "4.4.153"
-          - "4.4.167"
-          - "4.4.177"
-          - "4.4.192"
-          - "4.4.210"
-          - "4.4.228"
-          - "4.4.240"
-          - "4.4.260"
-          - "4.4.302"
-          - "4.9.96"
-          - "4.9.111"
-          - "4.9.117"
-          - "4.9.140"
-          - "4.9.148"
-          - "4.9.168"
-          - "4.9.186"
-          - "4.9.198"
-          - "4.9.210"
-          - "4.9.237"
-          - "4.9.253"
-          - "4.9.277"
-          - "4.9.290"
-          - "4.9.307"
-          - "4.9.316"
-          - "4.9.337"
-          - "4.14.42"
-          - "4.14.83"
-          - "4.14.117"
-          - "4.14.141"
-          - "4.14.150"
-          - "4.14.157"
-          - "4.14.168"
-          - "4.14.180"
-          - "4.14.186"
-          - "4.14.190"
-          - "4.14.202"
-          - "4.14.221"
-          - "4.14.258"
-          - "4.14.277"
-          - "4.14.290"
-          - "4.14.302"
-          - "4.14.315"
-          - "4.14.336"
-          - "4.19.81"
-          - "4.19.107"
-          - "4.19.113"
-          - "4.19.127"
-          - "4.19.140"
-          - "4.19.157"
-          - "4.19.177"
-          - "4.19.191"
-          - "4.19.208"
-          - "4.19.232"
-          - "4.19.256"
-          - "4.19.277"
-          - "4.19.290"
-          - "4.19.307"
-          - "4.19.314"
-          - "5.4.61"
-          - "5.4.86"
-          - "5.4.101"
-          - "5.4.110"
-          - "5.4.142"
-          - "5.4.147"
-          - "5.4.165"
-          - "5.4.179"
-          - "5.4.192"
-          - "5.4.210"
-          - "5.4.228"
-          - "5.4.247"
-          - "5.4.260"
-          - "5.4.276"
-          - "5.10.43"
-          - "5.10.66"
-          - "5.10.81"
-          - "5.10.101"
-          - "5.10.107"
-          - "5.10.117"
-          - "5.10.136"
-          - "5.10.149"
-          - "5.10.157"
-          - "5.10.168"
-          - "5.10.177"
-          - "5.10.185"
-          - "5.10.198"
-          - "5.10.209"
-          - "5.10.218"
-          - "5.15.41"
-          - "5.15.61"
-          - "5.15.74"
-          - "5.15.86"
-          - "5.15.94"
-          - "5.15.104"
-          - "5.15.110"
-          - "5.15.123"
-          - "5.15.131"
-          - "5.15.137"
-          - "5.15.148"
-          - "5.15.153"
-          - "5.15.160"
-          - "6.1.21"
-          - "6.1.25"
-          - "6.1.33"
-          - "6.1.38"
-          - "6.1.43"
-          - "6.1.50"
-          - "6.1.57"
-          - "6.1.63"
-          - "6.1.68"
-          - "6.1.75"
-          - "6.1.80"
-          - "6.1.86"
-          - "6.1.92"
-          - "6.6.2"
-          - "6.6.7"
-          - "6.6.13"
-          - "6.6.17"
-          - "6.6.21"
-          - "6.6.25"
-          - "6.6.30"
-          - "6.6.32"
-          - "6.12.1"
-          - "6.12.3"
+          - "samsung-f22"
+          - "kernel.org"
+        default: "samsung-f22"
+      kernel_version:
+        description: "kernel.org version (only used when source=kernel.org)"
+        required: false
+        type: string
+        default: "4.14.186"
+      defconfig:
+        description: "Defconfig name (samsung-f22: f22_defconfig / defconfig; kernel.org: defconfig)"
+        required: false
+        type: string
+        default: "f22_defconfig"
       local_version:
-        description: "Optional: local version suffix (e.g. -27270957)"
+        description: "Optional local version suffix (e.g. -27270957)"
         required: false
-        default: ""
         type: string
+        default: "-27270957"
       enable_modversions:
-        description: "Enable CONFIG_MODVERSIONS (needed if device vermagic has 'modversions')"
+        description: "Enable CONFIG_MODVERSIONS"
         required: false
-        default: false
         type: boolean
-      custom_vermagic:
-        description: "Optional: expected vermagic for verification (not a patch)"
-        required: false
-        default: ""
-        type: string
+        default: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Build for kernel ${{ github.event.inputs.kernel_version }}
+    name: Build (${{ github.event.inputs.source }})
 
     steps:
       - name: Checkout repository
@@ -179,35 +47,39 @@ jobs:
           sudo apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev wget cpio pahole dwarves python3 \
-            rsync kmod gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+            rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
       - name: Setup cross-compiler
         run: |
           echo "ARCH=arm64" >> $GITHUB_ENV
           echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
 
-      - name: Resolve kernel series
-        id: resolve
+      # ── SAMSUNG F22 SOURCE ──
+      - name: Clone Samsung F22 kernel source
+        if: ${{ github.event.inputs.source == 'samsung-f22' }}
+        run: |
+          git clone --depth=1 \
+            https://github.com/Samsung-MT6769-Devs/kernel_samsung_f22.git \
+            kernel-src
+          cd kernel-src
+          echo "HEAD: $(git rev-parse --short HEAD)"
+          ls arch/arm64/configs/ | head -20
+
+      # ── KERNEL.ORG SOURCE ──
+      - name: Download kernel.org source
+        if: ${{ github.event.inputs.source == 'kernel.org' }}
         run: |
           FULL="${{ github.event.inputs.kernel_version }}"
           MAJOR=$(echo $FULL | cut -d. -f1)
           MINOR=$(echo $FULL | cut -d. -f2)
           SERIES="${MAJOR}.${MINOR}"
-
-          echo "full=$FULL" >> $GITHUB_OUTPUT
           case "$SERIES" in
             3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
             5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
             6.1|6.6|6.12)            KORG_DIR="v6.x" ;;
             *)                       KORG_DIR="v${MAJOR}.x" ;;
           esac
-          echo "korg_dir=$KORG_DIR" >> $GITHUB_OUTPUT
-
-      - name: Download kernel source
-        run: |
-          FULL="${{ steps.resolve.outputs.full }}"
-          DIR="${{ steps.resolve.outputs.korg_dir }}"
-          URL="https://cdn.kernel.org/pub/linux/kernel/${DIR}/linux-${FULL}.tar.xz"
+          URL="https://cdn.kernel.org/pub/linux/kernel/${KORG_DIR}/linux-${FULL}.tar.xz"
           echo "Fetching $URL"
           wget -q --show-progress "$URL" -O kernel.tar.xz
           tar -xf kernel.tar.xz
@@ -219,14 +91,21 @@ jobs:
           if [ -f tools/objtool/Makefile ]; then
             sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
             echo "Patched objtool Makefile for ARCH=$(ARCH)"
-          else
-            echo "No objtool directory (normal for 3.18/4.4)"
           fi
 
-      - name: Generate minimal build config
+      - name: Generate build config
         run: |
           cd kernel-src
-          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE defconfig
+
+          # Samsung F22 tree ships its own defconfig; kernel.org uses the standard one.
+          DEFCONFIG="${{ github.event.inputs.defconfig }}"
+          if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
+            echo "WARN: ${DEFCONFIG} not found, falling back to defconfig"
+            DEFCONFIG="defconfig"
+          fi
+          echo "Using defconfig: $DEFCONFIG"
+
+          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE $DEFCONFIG
 
           scripts/config --enable  CONFIG_MODULES
           scripts/config --enable  CONFIG_MODULE_UNLOAD
@@ -239,20 +118,15 @@ jobs:
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
           scripts/config --disable CONFIG_STACK_VALIDATION
 
-          # ── VERMAGIC controls ──
           LV="${{ github.event.inputs.local_version }}"
           if [ -n "$LV" ]; then
             scripts/config --set-str CONFIG_LOCALVERSION "$LV"
-            echo "CONFIG_LOCALVERSION set to: $LV"
           fi
 
-          MODV="${{ github.event.inputs.enable_modversions }}"
-          if [ "$MODV" = "true" ]; then
+          if [ "${{ github.event.inputs.enable_modversions }}" = "true" ]; then
             scripts/config --enable CONFIG_MODVERSIONS
-            echo "CONFIG_MODVERSIONS enabled"
           else
             scripts/config --disable CONFIG_MODVERSIONS
-            echo "CONFIG_MODVERSIONS disabled"
           fi
 
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE olddefconfig
@@ -348,27 +222,6 @@ jobs:
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
-      - name: Verify vermagic against expected
-        run: |
-          KO=src/main/lullaby.ko
-          test -f "$KO" || { echo "ERROR: $KO missing"; exit 1; }
-
-          ACTUAL=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
-          echo "Actual vermagic:   $ACTUAL"
-
-          EXPECTED="${{ github.event.inputs.custom_vermagic }}"
-          if [ -n "$EXPECTED" ]; then
-            echo "Expected vermagic: $EXPECTED"
-            if [ "$ACTUAL" != "$EXPECTED" ]; then
-              echo "WARNING: vermagic does not match expected string."
-              echo "If you need an exact match, set local_version and enable_modversions inputs, then rebuild."
-            else
-              echo "Vermagic matches expected string."
-            fi
-          else
-            echo "No expected vermagic provided; skipping comparison."
-          fi
-
       - name: Verify output
         run: |
           ls -lh src/main/lullaby.ko
@@ -378,6 +231,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lullaby-ko-${{ github.event.inputs.kernel_version }}-arm64
+          name: lullaby-${{ github.event.inputs.source }}-arm64
           path: src/main/lullaby.ko
           retention-days: 30
