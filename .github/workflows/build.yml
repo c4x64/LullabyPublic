@@ -8,7 +8,7 @@ on:
         required: true
         type: choice
         options:
-          # ── 3.18 · Snapdragon 625 / 630 / 636 / 660 era ──────────────
+          # ── 3.18 ──
           - "3.18.14"
           - "3.18.31"
           - "3.18.35"
@@ -18,8 +18,7 @@ on:
           - "3.18.102"
           - "3.18.120"
           - "3.18.140"
-
-          # ── 4.4 · Snapdragon 820 / 821 / 835 · Exynos 8890/8895 ──────
+          # ── 4.4 ──
           - "4.4.21"
           - "4.4.78"
           - "4.4.83"
@@ -37,8 +36,7 @@ on:
           - "4.4.240"
           - "4.4.260"
           - "4.4.302"
-
-          # ── 4.9 · Snapdragon 845 · Exynos 9810 · Kirin 970 ───────────
+          # ── 4.9 ──
           - "4.9.96"
           - "4.9.111"
           - "4.9.117"
@@ -55,8 +53,7 @@ on:
           - "4.9.307"
           - "4.9.316"
           - "4.9.337"
-
-          # ── 4.14 · Snapdragon 855/865 · Exynos 9820 · Kirin 980/990 ──
+          # ── 4.14 ──
           - "4.14.42"
           - "4.14.83"
           - "4.14.117"
@@ -75,8 +72,7 @@ on:
           - "4.14.302"
           - "4.14.315"
           - "4.14.336"
-
-          # ── 4.19 · Snapdragon 870/888 · MT6893 · Exynos 2100 partial ─
+          # ── 4.19 ──
           - "4.19.81"
           - "4.19.107"
           - "4.19.113"
@@ -92,8 +88,7 @@ on:
           - "4.19.290"
           - "4.19.307"
           - "4.19.314"
-
-          # ── 5.4 · Snapdragon 888 · Exynos 2100 · Tensor G1 (Pixel 6) ─
+          # ── 5.4 ──
           - "5.4.61"
           - "5.4.86"
           - "5.4.101"
@@ -108,8 +103,7 @@ on:
           - "5.4.247"
           - "5.4.260"
           - "5.4.276"
-
-          # ── 5.10 · SD 8 Gen1 · Tensor G2 (Pixel 7) · GKI baseline ───
+          # ── 5.10 ──
           - "5.10.43"
           - "5.10.66"
           - "5.10.81"
@@ -125,8 +119,7 @@ on:
           - "5.10.198"
           - "5.10.209"
           - "5.10.218"
-
-          # ── 5.15 · SD 8 Gen2 · Tensor G3 (Pixel 8) ───────────────────
+          # ── 5.15 ──
           - "5.15.41"
           - "5.15.61"
           - "5.15.74"
@@ -140,8 +133,7 @@ on:
           - "5.15.148"
           - "5.15.153"
           - "5.15.160"
-
-          # ── 6.1 · SD 8 Gen3 · Tensor G4 (Pixel 9) ────────────────────
+          # ── 6.1 ──
           - "6.1.21"
           - "6.1.25"
           - "6.1.33"
@@ -155,8 +147,7 @@ on:
           - "6.1.80"
           - "6.1.86"
           - "6.1.92"
-
-          # ── 6.6 · SD 8 Elite · emerging GKI ──────────────────────────
+          # ── 6.6 ──
           - "6.6.2"
           - "6.6.7"
           - "6.6.13"
@@ -165,8 +156,7 @@ on:
           - "6.6.25"
           - "6.6.30"
           - "6.6.32"
-
-          # ── 6.12 · bleeding edge ──────────────────────────────────────
+          # ── 6.12 ──
           - "6.12.1"
           - "6.12.3"
 
@@ -183,21 +173,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y \
-            build-essential \
-            bc \
-            bison \
-            flex \
-            libssl-dev \
-            libelf-dev \
-            libncurses-dev \
-            wget \
-            cpio \
-            pahole \
-            dwarves \
-            python3 \
-            rsync \
-            kmod \
-            gcc-aarch64-linux-gnu
+            build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev wget cpio pahole dwarves python3 \
+            rsync kmod gcc-aarch64-linux-gnu
 
       - name: Setup cross-compiler
         run: |
@@ -213,9 +191,7 @@ jobs:
           SERIES="${MAJOR}.${MINOR}"
 
           echo "full=$FULL"     >> $GITHUB_OUTPUT
-          echo "major=$MAJOR"   >> $GITHUB_OUTPUT
-          echo "series=$SERIES" >> $GITHUB_OUTPUT
-
+          
           case "$SERIES" in
             3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
             5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
@@ -223,7 +199,6 @@ jobs:
             *)                       KORG_DIR="v${MAJOR}.x" ;;
           esac
           echo "korg_dir=$KORG_DIR" >> $GITHUB_OUTPUT
-          echo "Resolved: $FULL (dir: $KORG_DIR)"
 
       - name: Download kernel source
         run: |
@@ -235,6 +210,18 @@ jobs:
           wget -q --show-progress "$URL" -O kernel.tar.xz
           tar -xf kernel.tar.xz
           mv linux-${FULL} kernel-src
+
+      - name: Patch objtool Makefile for cross-compile
+        run: |
+          cd kernel-src
+          # Fix: use $(ARCH) instead of $(HOSTARCH) to find asm/orc_types.h
+          # Only applicable to kernels that have tools/objtool
+          if [ -f tools/objtool/Makefile ]; then
+            sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
+            echo "Patched objtool Makefile for ARCH=$(ARCH)"
+          else
+            echo "No objtool directory found (normal for 3.18/4.4)"
+          fi
 
       - name: Generate minimal build config
         run: |
@@ -250,33 +237,28 @@ jobs:
           scripts/config --disable CONFIG_MODULE_SIG
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
           scripts/config --disable CONFIG_MODVERSIONS
-          scripts/config --disable CONFIG_DEBUG_INFO_BTF 2>/dev/null || true
-
+          scripts/config --disable CONFIG_DEBUG_INFO_BTF
+          # Turn off stack validation to avoid objtool entirely on module build
+          scripts/config --disable CONFIG_STACK_VALIDATION
+          
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE olddefconfig
+
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
 
+          # Fix strlcpy glibc clash
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
 
-          # objtool: invoke the top-level tools target so it links properly
-          make -C tools objtool -j$(nproc) WERROR=0 2>&1 | tail -20
-
-          # If the binary still isn't there, try the subdirectory target explicitly
-          if [ ! -x tools/objtool/objtool ]; then
-            echo "objtool not linked via tools/, retrying with explicit target"
-            make -C tools/objtool objtool -j$(nproc) WERROR=0 2>&1 | tail -20
+          # If objtool exists, build it explicitly just in case
+          if [ -d tools/objtool ]; then
+            echo "Building objtool..."
+            make -C tools objtool -j$(nproc) WERROR=0 2>&1 | tail -20 || true
           fi
 
+          # Prepare modules
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
-
-          if [ ! -x tools/objtool/objtool ]; then
-            echo "ERROR: objtool missing after both attempts"
-            ls -la tools/objtool/ | head -30
-            exit 1
-          fi
-          echo "objtool OK"
 
       - name: Write Kbuild and inject standalone glue
         run: |
@@ -288,7 +270,6 @@ jobs:
           obj-m := lullaby.o
           KBUILD
 
-          # Only inject the glue once; if it's already there, skip
           if ! grep -q "LULLABY_STANDALONE" src/main/lullaby.c; then
           cat >> src/main/lullaby.c <<'PATCH'
 
