@@ -49,12 +49,6 @@ jobs:
             libncurses-dev wget cpio pahole dwarves python3 \
             rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Setup cross-compiler
-        run: |
-          echo "ARCH=arm64" >> $GITHUB_ENV
-          echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
-
-      # ── SAMSUNG F22 SOURCE ──
       - name: Clone Samsung F22 kernel source
         if: ${{ github.event.inputs.source == 'samsung-f22' }}
         run: |
@@ -65,7 +59,6 @@ jobs:
           echo "HEAD: $(git rev-parse --short HEAD)"
           ls arch/arm64/configs/ | head -20
 
-      # ── KERNEL.ORG SOURCE ──
       - name: Download kernel.org source
         if: ${{ github.event.inputs.source == 'kernel.org' }}
         run: |
@@ -97,7 +90,10 @@ jobs:
         run: |
           cd kernel-src
 
-          # Samsung F22 tree ships its own defconfig; kernel.org uses the standard one.
+          # Defconfig phase is host-side only; no CROSS_COMPILE
+          unset CROSS_COMPILE
+          export ARCH=arm64
+
           DEFCONFIG="${{ github.event.inputs.defconfig }}"
           if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
             echo "WARN: ${DEFCONFIG} not found, falling back to defconfig"
@@ -105,7 +101,7 @@ jobs:
           fi
           echo "Using defconfig: $DEFCONFIG"
 
-          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE $DEFCONFIG
+          make ARCH=arm64 $DEFCONFIG
 
           scripts/config --enable  CONFIG_MODULES
           scripts/config --enable  CONFIG_MODULE_UNLOAD
@@ -129,19 +125,26 @@ jobs:
             scripts/config --disable CONFIG_MODVERSIONS
           fi
 
-          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE olddefconfig
+          make ARCH=arm64 olddefconfig
 
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
+
+          # Host tools (objtool, fixdep) must use the native compiler
+          export HOSTCC=gcc
+          export HOSTCXX=g++
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
 
+          # objtool: host tool, no CROSS_COMPILE
           if [ -d tools/objtool ]; then
             echo "Building objtool..."
             make -C tools objtool -j$(nproc) WERROR=0 2>&1 | tail -20 || true
           fi
 
-          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE modules_prepare -j$(nproc) \
+          # modules_prepare: needs the cross toolchain
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
       - name: Write Kbuild and inject standalone glue
@@ -216,7 +219,7 @@ jobs:
         run: |
           set -x
           make -C kernel-src \
-            ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE \
+            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             M=$(pwd)/src/main \
             modules \
             -j$(nproc) \
