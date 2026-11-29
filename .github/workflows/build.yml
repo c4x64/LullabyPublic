@@ -47,7 +47,8 @@ jobs:
           sudo apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev wget cpio pahole dwarves python3 \
-            rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+            rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm
 
       - name: Clone Samsung F22 kernel source
         if: ${{ github.event.inputs.source == 'samsung-f22' }}
@@ -89,8 +90,6 @@ jobs:
       - name: Generate build config
         run: |
           cd kernel-src
-
-          # Defconfig phase is host-side only; no CROSS_COMPILE
           unset CROSS_COMPILE
           export ARCH=arm64
 
@@ -100,7 +99,6 @@ jobs:
             DEFCONFIG="defconfig"
           fi
           echo "Using defconfig: $DEFCONFIG"
-
           make ARCH=arm64 $DEFCONFIG
 
           scripts/config --enable  CONFIG_MODULES
@@ -118,31 +116,28 @@ jobs:
           if [ -n "$LV" ]; then
             scripts/config --set-str CONFIG_LOCALVERSION "$LV"
           fi
-
           if [ "${{ github.event.inputs.enable_modversions }}" = "true" ]; then
             scripts/config --enable CONFIG_MODVERSIONS
           else
             scripts/config --disable CONFIG_MODVERSIONS
           fi
-
           make ARCH=arm64 olddefconfig
 
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
-
-          # Host tools (objtool, fixdep) must use the native compiler
-          export HOSTCC=gcc
-          export HOSTCXX=g++
+          # Use Clang and LLD for host tools, as the Samsung tree expects
+          export HOSTCC=clang
+          export HOSTCXX=clang++
+          export HOSTLD=ld.lld
+          export HOSTLDFLAGS="-fuse-ld=lld"
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
 
-          # objtool: host tool, no CROSS_COMPILE
           if [ -d tools/objtool ]; then
             echo "Building objtool..."
             make -C tools objtool -j$(nproc) WERROR=0 2>&1 | tail -20 || true
           fi
 
-          # modules_prepare: needs the cross toolchain
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
