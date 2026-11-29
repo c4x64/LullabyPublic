@@ -8,7 +8,6 @@ on:
         required: true
         type: choice
         options:
-          # ── 3.18 ──
           - "3.18.14"
           - "3.18.31"
           - "3.18.35"
@@ -18,7 +17,6 @@ on:
           - "3.18.102"
           - "3.18.120"
           - "3.18.140"
-          # ── 4.4 ──
           - "4.4.21"
           - "4.4.78"
           - "4.4.83"
@@ -36,7 +34,6 @@ on:
           - "4.4.240"
           - "4.4.260"
           - "4.4.302"
-          # ── 4.9 ──
           - "4.9.96"
           - "4.9.111"
           - "4.9.117"
@@ -53,7 +50,6 @@ on:
           - "4.9.307"
           - "4.9.316"
           - "4.9.337"
-          # ── 4.14 ──
           - "4.14.42"
           - "4.14.83"
           - "4.14.117"
@@ -72,7 +68,6 @@ on:
           - "4.14.302"
           - "4.14.315"
           - "4.14.336"
-          # ── 4.19 ──
           - "4.19.81"
           - "4.19.107"
           - "4.19.113"
@@ -88,7 +83,6 @@ on:
           - "4.19.290"
           - "4.19.307"
           - "4.19.314"
-          # ── 5.4 ──
           - "5.4.61"
           - "5.4.86"
           - "5.4.101"
@@ -103,7 +97,6 @@ on:
           - "5.4.247"
           - "5.4.260"
           - "5.4.276"
-          # ── 5.10 ──
           - "5.10.43"
           - "5.10.66"
           - "5.10.81"
@@ -119,7 +112,6 @@ on:
           - "5.10.198"
           - "5.10.209"
           - "5.10.218"
-          # ── 5.15 ──
           - "5.15.41"
           - "5.15.61"
           - "5.15.74"
@@ -133,7 +125,6 @@ on:
           - "5.15.148"
           - "5.15.153"
           - "5.15.160"
-          # ── 6.1 ──
           - "6.1.21"
           - "6.1.25"
           - "6.1.33"
@@ -147,7 +138,6 @@ on:
           - "6.1.80"
           - "6.1.86"
           - "6.1.92"
-          # ── 6.6 ──
           - "6.6.2"
           - "6.6.7"
           - "6.6.13"
@@ -156,9 +146,13 @@ on:
           - "6.6.25"
           - "6.6.30"
           - "6.6.32"
-          # ── 6.12 ──
           - "6.12.1"
           - "6.12.3"
+      custom_vermagic:
+        description: "Optional: custom vermagic string (must be <= stock length)"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   build:
@@ -175,7 +169,7 @@ jobs:
           sudo apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev wget cpio pahole dwarves python3 \
-            rsync kmod gcc-aarch64-linux-gnu
+            rsync kmod gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
       - name: Setup cross-compiler
         run: |
@@ -190,8 +184,7 @@ jobs:
           MINOR=$(echo $FULL | cut -d. -f2)
           SERIES="${MAJOR}.${MINOR}"
 
-          echo "full=$FULL"     >> $GITHUB_OUTPUT
-          
+          echo "full=$FULL" >> $GITHUB_OUTPUT
           case "$SERIES" in
             3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
             5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
@@ -205,7 +198,6 @@ jobs:
           FULL="${{ steps.resolve.outputs.full }}"
           DIR="${{ steps.resolve.outputs.korg_dir }}"
           URL="https://cdn.kernel.org/pub/linux/kernel/${DIR}/linux-${FULL}.tar.xz"
-
           echo "Fetching $URL"
           wget -q --show-progress "$URL" -O kernel.tar.xz
           tar -xf kernel.tar.xz
@@ -214,13 +206,11 @@ jobs:
       - name: Patch objtool Makefile for cross-compile
         run: |
           cd kernel-src
-          # Fix: use $(ARCH) instead of $(HOSTARCH) to find asm/orc_types.h
-          # Only applicable to kernels that have tools/objtool
           if [ -f tools/objtool/Makefile ]; then
             sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
             echo "Patched objtool Makefile for ARCH=$(ARCH)"
           else
-            echo "No objtool directory found (normal for 3.18/4.4)"
+            echo "No objtool directory (normal for 3.18/4.4)"
           fi
 
       - name: Generate minimal build config
@@ -238,25 +228,20 @@ jobs:
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
           scripts/config --disable CONFIG_MODVERSIONS
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
-          # Turn off stack validation to avoid objtool entirely on module build
           scripts/config --disable CONFIG_STACK_VALIDATION
-          
+
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE olddefconfig
 
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
-
-          # Fix strlcpy glibc clash
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
 
-          # If objtool exists, build it explicitly just in case
           if [ -d tools/objtool ]; then
             echo "Building objtool..."
             make -C tools objtool -j$(nproc) WERROR=0 2>&1 | tail -20 || true
           fi
 
-          # Prepare modules
           make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
@@ -337,6 +322,58 @@ jobs:
             modules \
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
+
+      - name: Patch vermagic (optional)
+        if: ${{ github.event.inputs.custom_vermagic != '' }}
+        run: |
+          set -e
+          KO=src/main/lullaby.ko
+          NEW_VM="${{ github.event.inputs.custom_vermagic }}"
+
+          test -f "$KO" || { echo "ERROR: $KO missing"; exit 1; }
+
+          ORIG=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
+          echo "Original vermagic: $ORIG"
+          echo "Requested vermagic: $NEW_VM"
+
+          ORIG_LEN=${#ORIG}
+          NEW_LEN=${#NEW_VM}
+
+          if [ "$NEW_LEN" -gt "$ORIG_LEN" ]; then
+            echo "ERROR: new vermagic is longer than original ($NEW_LEN > $ORIG_LEN)"
+            echo "objcopy cannot extend the .modinfo string; shorten it."
+            exit 1
+          fi
+
+          # Build a null-padded replacement so the .modinfo section size is preserved
+          PADDED="$NEW_VM"
+          while [ ${#PADDED} -lt "$ORIG_LEN" ]; do PADDED="${PADDED}x"; done
+          # Now replace the padding with nulls using a small python helper
+          python3 - <<PYEOF
+          import struct
+
+          ko_path = "$KO"
+          old = b"$ORIG"
+          new = b"$NEW_VM"
+          pad_len = len(old) - len(new)
+          if pad_len < 0:
+              raise SystemExit("new vermagic longer than old")
+
+          with open(ko_path, "r+b") as f:
+              data = f.read()
+              idx = data.find(old)
+              if idx < 0:
+                  raise SystemExit("vermagic string not found in .ko")
+              # Overwrite with new + null padding
+              replaced = new + b"\x00" * pad_len
+              data = data[:idx] + replaced + data[idx + len(old):]
+              f.seek(0)
+              f.write(data)
+          print(f"Patched vermagic at offset 0x{idx:x}: {old!r} -> {new!r}")
+          PYEOF
+
+          VERIFY=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
+          echo "Patched vermagic: $VERIFY"
 
       - name: Verify output
         run: |
