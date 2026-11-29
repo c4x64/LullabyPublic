@@ -48,7 +48,7 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev wget cpio pahole dwarves python3 \
             rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            clang lld llvm
+            clang lld llvm gcc-arm-linux-gnueabihf
 
       - name: Clone Samsung F22 kernel source
         if: ${{ github.event.inputs.source == 'samsung-f22' }}
@@ -111,6 +111,8 @@ jobs:
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
           scripts/config --disable CONFIG_STACK_VALIDATION
+          # ── FIX: disable compat vDSO so the build doesn't demand a 32-bit toolchain ──
+          scripts/config --disable CONFIG_COMPAT_VDSO
 
           LV="${{ github.event.inputs.local_version }}"
           if [ -n "$LV" ]; then
@@ -126,16 +128,18 @@ jobs:
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
-          # Use Clang and LLD for host tools, as the Samsung tree expects
           export HOSTCC=clang
           export HOSTCXX=clang++
           export HOSTLD=ld.lld
           export HOSTLDFLAGS="-fuse-ld=lld"
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
+          # ── FIX: force new libelf API names so -Werror doesn't trip on deprecation ──
+          export OBJTOOL_CFLAGS="-DLIBELF_USE_DEPRECATED"
 
           if [ -d tools/objtool ]; then
             echo "Building objtool..."
-            make -C tools objtool -j$(nproc) WERROR=0 2>&1 | tail -20 || true
+            make -C tools objtool -j$(nproc) WERROR=0 \
+              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED" 2>&1 | tail -30 || true
           fi
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
