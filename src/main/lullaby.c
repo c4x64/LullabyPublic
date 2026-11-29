@@ -1,18 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Lullaby — physical memory R/W + virtual process-memory R/W component.
- * MinSDK: 5.10 (GKI 5.10+, Android GKI-compliant)
  *
- * Not a standalone .ko. Built as a translation unit inside master.ko.
- * master.ko calls lullaby_init() during module_init() and registers the
- * char device.  Userspace communicates via /dev/lullaby using ioctl().
- *
- * Two backends:
- *   PHYSICAL  — direct-mapped DRAM access via phys_to_virt().
- *   VIRTUAL   — cross-process VA access via get_user_pages_remote() +
- *               kmap_local_page(). No /proc/<pid>/mem.
- *
- * ioctl codes are defined in LullabyUserspace.h (shared with the daemon).
+ * Builds from Linux 3.18 up to 6.12.
+ * Not a standalone .ko — compiled as a TU inside master.ko or, in CI,
+ * wrapped by the standalone glue in Kbuild.
  */
 
 #include <linux/module.h>
@@ -34,11 +26,17 @@
 #include <linux/atomic.h>
 #include <linux/mutex.h>
 
+/* get_task_struct lives in <linux/sched/task.h> from 4.11 onward.
+ * Before that, it was pulled in through <linux/sched.h>. Including both
+ * is safe on every kernel. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+#include <linux/sched/task.h>
+#endif
+
 /* Keep in sync with LullabyUserspace.h */
 #define LULLABY_MAGIC       'L'
 #define LULLABY_DEV_NAME    "lullaby"
 
-/* ioctl structures — identical layout to userspace header */
 struct lullaby_phys_req {
     __u64 phys_addr;
     __u64 user_buf;
@@ -59,20 +57,61 @@ struct lullaby_virt_req {
 #define LULLABY_IOC_VIRT_WRITE _IOW (LULLABY_MAGIC, 4, struct lullaby_virt_req)
 #define LULLABY_IOC_PING       _IO  (LULLABY_MAGIC, 0)
 
-/* Cap per-request size to keep vmalloc sane on mobile RAM */
 #define LULLABY_MAX_XFER       (PAGE_SIZE * 64)
 #define LULLABY_MAX_VIRT_XFER  (PAGE_SIZE * 256)
 
-/* Serialize xfer calls; GUP is not reentrant-safe per-call here */
 static DEFINE_MUTEX(lullaby_xfer_lock);
 
-/* ------------------------------------------------------------------ */
-/* Physical memory helpers                                              */
-/*                                                                      */
-/* phys_to_virt() only guarantees validity inside the linear map. We   */
-/* add a lightweight sanity guard: reject 0 and non-canonical sizes,   */
-/* and use copy_to/from_user, which honours hardened_usercopy.         */
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
+/* Version-compat layer                                                */
+/* ================================================================== */
+
+/* --- gup_flags_t exists from 4.18; before that, plain unsigned int --- */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0)
+typedef unsigned int gup_flags_t;
+#endif
+
+/* --- kmap_atomic → kmap_local_page at 5.11 --- */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0)
+#define lullaby_kmap(page)   kmap_atomic(page)
+#define lullaby_kunmap(addr) kunmap_atomic(addr)
+#else
+#define lullaby_kmap(page)   kmap_local_page(page)
+#define lullaby_kunmap(addr) kunmap_local(addr)
+#endif
+
+/* --- get_user_pages_remote: five signature breakpoints ---
+ *   3.18 – 4.5: (tsk, mm, start, nr, write, force, pages, vmas)
+ *   4.6  – 4.8: (tsk, mm, start, nr, write, force, pages, vmas, NULL)
+ *   4.9  – 5.8: (tsk, mm, start, nr, gup_flags, pages, vmas, NULL)
+ *   5.9  – +   : (mm, start, nr, gup_flags, pages, vmas, NULL)
+ */
+static inline long
+lullaby_gup_remote(struct task_struct *tsk, struct mm_struct *mm,
+                   unsigned long addr, gup_flags_t gflags,
+                   struct page **page, int write)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0)
+    /* Oldest form: split write/force bools */
+    return get_user_pages_remote(tsk, mm, addr, 1,
+                                 write ? 1 : 0, 1,
+                                 page, NULL);
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0)
+    return get_user_pages_remote(tsk, mm, addr, 1,
+                                 write ? 1 : 0, 1,
+                                 page, NULL, NULL);
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+    return get_user_pages_remote(tsk, mm, addr, 1, gflags,
+                                 page, NULL, NULL);
+#else
+    return get_user_pages_remote(mm, addr, 1, gflags,
+                                 page, NULL, NULL);
+#endif
+}
+
+/* ================================================================== */
+/* Physical memory helpers                                             */
+/* ================================================================== */
 
 static int lullaby_phys_read(struct lullaby_phys_req __user *ureq)
 {
@@ -131,13 +170,9 @@ out:
     return ret;
 }
 
-/* ------------------------------------------------------------------ */
-/* Virtual memory helpers (cross-process, GKI-safe)                    */
-/*                                                                      */
-/* GUP API: 5.9+ dropped the `task` arg. GKI 5.10 uses the new form.   */
-/* kmap_atomic was removed for arm64 in favor of kmap_local_page.      */
-/* FOLL_FORCE is required to write into COW-mapped pages.              */
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
+/* Virtual memory helpers                                              */
+/* ================================================================== */
 
 static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
                                 void __user *user_buf, size_t size, bool write)
@@ -183,16 +218,10 @@ static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
         unsigned long cur_addr = remote_addr + done;
         size_t chunk;
         void *maddr;
-        int npages;
+        long npages;
         gup_flags_t gflags = (write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
-        npages = get_user_pages_remote(mm, cur_addr, 1, gflags,
-                                       &page, NULL, NULL);
-#else
-        npages = get_user_pages_remote(task, mm, cur_addr, 1, gflags,
-                                       &page, NULL, NULL);
-#endif
+        npages = lullaby_gup_remote(task, mm, cur_addr, gflags, &page, write);
         if (npages <= 0) {
             ret = -EFAULT;
             break;
@@ -201,12 +230,12 @@ static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
         offset = cur_addr & (PAGE_SIZE - 1);
         chunk  = min(size - done, (size_t)(PAGE_SIZE - offset));
 
-        maddr = kmap_local_page(page);
+        maddr = lullaby_kmap(page);
         if (write)
             memcpy(maddr + offset, kbuf + done, chunk);
         else
             memcpy(kbuf + done, maddr + offset, chunk);
-        kunmap_local(maddr);
+        lullaby_kunmap(maddr);
 
         if (write)
             set_page_dirty_lock(page);
@@ -262,9 +291,9 @@ static int lullaby_virt_write(struct lullaby_virt_req __user *ureq)
     return ret;
 }
 
-/* ------------------------------------------------------------------ */
-/* File operations                                                      */
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
+/* File operations                                                     */
+/* ================================================================== */
 
 static long lullaby_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
@@ -284,7 +313,6 @@ static long lullaby_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
     }
 }
 
-/* Legacy read/write retained for compat — physical address via f_pos */
 static ssize_t lullaby_read(struct file *f, char __user *buf, size_t n, loff_t *pa)
 {
     void *virt;
@@ -335,9 +363,9 @@ const struct file_operations lullaby_fops = {
     .llseek         = default_llseek,
 };
 
-/* ------------------------------------------------------------------ */
-/* Lifecycle (called by master.ko)                                      */
-/* ------------------------------------------------------------------ */
+/* ================================================================== */
+/* Lifecycle                                                          */
+/* ================================================================== */
 
 int lullaby_init(void)
 {

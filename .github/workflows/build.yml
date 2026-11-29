@@ -196,7 +196,13 @@ jobs:
             dwarves \
             python3 \
             rsync \
-            kmod
+            kmod \
+            gcc-aarch64-linux-gnu
+
+      - name: Setup cross-compiler
+        run: |
+          echo "ARCH=arm64" >> $GITHUB_ENV
+          echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
 
       - name: Resolve kernel series
         id: resolve
@@ -233,7 +239,7 @@ jobs:
       - name: Generate minimal build config
         run: |
           cd kernel-src
-          make defconfig
+          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE defconfig
 
           scripts/config --enable  CONFIG_MODULES
           scripts/config --enable  CONFIG_MODULE_UNLOAD
@@ -246,29 +252,21 @@ jobs:
           scripts/config --disable CONFIG_MODVERSIONS
           scripts/config --disable CONFIG_DEBUG_INFO_BTF 2>/dev/null || true
 
-          make olddefconfig
+          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE olddefconfig
 
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
 
-          # ── Fix 1: strlcpy glibc clash ──
-          # glibc 2.38+ ships strlcpy(), colliding with tools/lib/string.c.
-          # We force the __GLIBC__ guard so the kernel's weak impl is skipped.
+          # Fix strlcpy glibc clash (glibc 2.38+ ships strlcpy)
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
 
-          # ── Fix 2: build objtool FIRST ──
-          # modules_prepare doesn't always build objtool, and out-of-tree
-          # modules on 4.14+ need tools/objtool/objtool to exist.
+          # objtool must exist before out-of-tree module builds on 4.14+
           make -C tools/objtool -j$(nproc) WERROR=0 2>&1 | tail -10
 
-          # ── Fix 3: prepare the rest of the tree ──
-          make modules_prepare -j$(nproc) \
-            WERROR=0 CONFIG_WERROR=n \
-            KCFLAGS=-Wno-error \
-            2>&1 | tail -20
+          make ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE modules_prepare -j$(nproc) \
+            WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
-          # ── Verify ──
           if [ ! -x tools/objtool/objtool ]; then
             echo "ERROR: objtool missing after build"
             exit 1
@@ -285,6 +283,8 @@ jobs:
           obj-m := lullaby.o
           KBUILD
 
+          # Only inject the glue once; if it's already there, skip
+          if ! grep -q "LULLABY_STANDALONE" src/main/lullaby.c; then
           cat >> src/main/lullaby.c <<'PATCH'
 
           /* ----- Standalone module glue (CI build only) ----- */
@@ -340,10 +340,13 @@ jobs:
           MODULE_VERSION("1.0");
           #endif /* LULLABY_STANDALONE */
           PATCH
+          fi
 
       - name: Build kernel module
         run: |
+          set -x
           make -C kernel-src \
+            ARCH=$ARCH CROSS_COMPILE=$CROSS_COMPILE \
             M=$(pwd)/src/main \
             modules \
             -j$(nproc) \
@@ -358,6 +361,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lullaby-ko-${{ github.event.inputs.kernel_version }}
+          name: lullaby-ko-${{ github.event.inputs.kernel_version }}-arm64
           path: src/main/lullaby.ko
           retention-days: 30
