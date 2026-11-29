@@ -1,16 +1,29 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Lullaby — physical memory R/W + virtual process-memory R/W component.
+ * Lullaby — physical + virtual process-memory R/W.
  *
  * Builds from Linux 3.18 through 6.12.
  *
- * Safety guarantees:
- *   - phys path validates every physical page with pfn_valid() before
- *     kmap_atomic(). No phys_to_virt, no linear-map assumptions.
- *   - virt path validates pid, size, and remote_addr overflow.
- *   - All user pointers pre-checked with access_ok().
- *   - open() requires CAP_SYS_ADMIN.
- *   - Every bounds check happens before any memory access.
+ * Safety guarantees (all enforced before any memory access):
+ *
+ *   Phys path:
+ *     - Size, overflow, userspace-buffer validation.
+ *     - Low physical page (0x0 - PAGE_SIZE) rejected — vectors/firmware.
+ *     - Range overlapping the kernel image rejected.
+ *     - Per-page: pfn_valid(), !PageReserved(), !PageSlab().
+ *     - Only real DRAM-backed pages pass.
+ *
+ *   Virt path:
+ *     - pid <= 1 rejected (swapper, init).
+ *     - remote_addr must be in the userspace window (access_ok).
+ *     - user_buf must be a valid userspace pointer (access_ok).
+ *     - Target mm must not be init_mm.
+ *     - Per-page after GUP: !PageReserved(), !PageSlab().
+ *     - Writes to VM_IO / VM_PFNMAP rejected by GUP itself.
+ *
+ *   Global:
+ *     - open() requires CAP_SYS_ADMIN.
+ *     - Concurrent xfer calls serialised with a mutex.
  */
 
 #include <linux/module.h>
@@ -112,22 +125,59 @@ lullaby_gup_remote(struct task_struct *tsk, struct mm_struct *mm,
 }
 
 /* ================================================================== */
+/* Safety helpers                                                     */
+/* ================================================================== */
+
+/* Kernel image physical range (_text.._end). Returns true on overlap. */
+static bool lullaby_phys_overlaps_kernel(phys_addr_t addr, size_t size)
+{
+    extern char _text[], _end[];
+    phys_addr_t kstart, kend;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 6, 0)
+    kstart = __pa_symbol(_text);
+    kend   = __pa_symbol(_end);
+#else
+    kstart = virt_to_phys((void *)_text);
+    kend   = virt_to_phys((void *)_end);
+#endif
+
+    if (kend <= kstart)
+        return false;
+    return (addr + size > kstart) && (addr < kend);
+}
+
+/* A page is unsafe for direct access if it is reserved or slab-backed. */
+static inline bool lullaby_page_unsafe(struct page *page)
+{
+    if (!page) return true;
+    if (PageReserved(page)) return true;
+    if (PageSlab(page))     return true;
+    return false;
+}
+
+/* ================================================================== */
 /* Physical memory — page-walked, no phys_to_virt()                    */
 /* ================================================================== */
 
 static int lullaby_phys_xfer(u64 phys_addr, u64 user_buf_addr, u64 size, bool write)
 {
-    phys_addr_t addr     = (phys_addr_t)phys_addr;
-    u8 __user  *user_buf = (u8 __user *)(uintptr_t)user_buf_addr;
+    phys_addr_t addr      = (phys_addr_t)phys_addr;
+    u8 __user  *user_buf  = (u8 __user *)(uintptr_t)user_buf_addr;
     size_t      remaining = (size_t)size;
     size_t      done = 0;
     u8         *kbuf = NULL;
     int         ret = 0;
 
+    /* --- input validation --- */
     if (!remaining || remaining > LULLABY_MAX_XFER)
         return -EINVAL;
     if (addr + remaining < addr)
         return -EINVAL;
+    if (addr < PAGE_SIZE)
+        return -EACCES;                          /* vectors, firmware header */
+    if (lullaby_phys_overlaps_kernel(addr, remaining))
+        return -EACCES;                          /* kernel text / data / bss */
     if (!lullaby_access_ok_rw(user_buf, remaining))
         return -EFAULT;
 
@@ -151,10 +201,16 @@ static int lullaby_phys_xfer(u64 phys_addr, u64 user_buf_addr, u64 size, bool wr
         if (chunk > PAGE_SIZE - offset)
             chunk = PAGE_SIZE - offset;
 
-        if (!pfn_valid(pfn)) { ret = -EINVAL; break; }
+        if (!pfn_valid(pfn)) {
+            ret = -EACCES;                       /* hole, MMIO, beyond DRAM */
+            break;
+        }
 
         page = pfn_to_page(pfn);
-        if (!page)           { ret = -EINVAL; break; }
+        if (lullaby_page_unsafe(page)) {
+            ret = -EACCES;                       /* MMIO, firmware, slab */
+            break;
+        }
 
         maddr = lullaby_kmap(page);
 
@@ -205,18 +261,20 @@ static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
     int                 ret = 0;
     u8                 *kbuf;
 
-    if (pid <= 0)
-        return -EINVAL;
+    /* --- input validation --- */
+    if (pid <= 1)
+        return -EINVAL;                          /* swapper, init */
     if (!size || size > LULLABY_MAX_VIRT_XFER)
         return -EINVAL;
     if (remote_addr + size < remote_addr)
         return -EINVAL;
     if (!lullaby_access_ok_rw(user_buf, size))
         return -EFAULT;
+    if (!lullaby_access_ok_rw((void __user *)remote_addr, size))
+        return -EACCES;                          /* kernel-space VA */
 
     kbuf = vmalloc(size);
-    if (!kbuf)
-        return -ENOMEM;
+    if (!kbuf) return -ENOMEM;
 
     if (write) {
         if (copy_from_user(kbuf, user_buf, size)) {
@@ -240,6 +298,11 @@ static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
         ret = -EINVAL;
         goto out_task;
     }
+    if (mm == &init_mm) {
+        mmput(mm);
+        ret = -EACCES;                           /* kernel mm_struct */
+        goto out_task;
+    }
 
     while (done < size) {
         struct page *page = NULL;
@@ -252,6 +315,12 @@ static int xfer_process_memory(pid_t pid, unsigned long remote_addr,
         npages = lullaby_gup_remote(task, mm, cur_addr, gflags, &page, write);
         if (npages <= 0) {
             ret = -EFAULT;
+            break;
+        }
+
+        if (lullaby_page_unsafe(page)) {
+            if (page) put_page(page);
+            ret = -EACCES;                       /* MMIO, firmware, slab */
             break;
         }
 
