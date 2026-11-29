@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_version:
-        description: "Exact kernel version (e.g. 4.14.186)"
+        description: "Exact kernel version (e.g. 5.10.107)"
         required: true
         type: choice
         options:
@@ -210,7 +210,6 @@ jobs:
           echo "major=$MAJOR"   >> $GITHUB_OUTPUT
           echo "series=$SERIES" >> $GITHUB_OUTPUT
 
-          # 3.18 and 4.4 tarballs live under v4.x on kernel.org
           case "$SERIES" in
             3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
             5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
@@ -244,7 +243,7 @@ jobs:
           scripts/config --enable  CONFIG_HIGHMEM
           scripts/config --disable CONFIG_MODULE_SIG
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
-          # pahole/BTF not available on all old branches — suppress
+          scripts/config --disable CONFIG_MODVERSIONS
           scripts/config --disable CONFIG_DEBUG_INFO_BTF 2>/dev/null || true
 
           make olddefconfig
@@ -253,20 +252,34 @@ jobs:
         run: |
           cd kernel-src
 
-          # Host-compiler / glibc mismatch: kernel host tools re-declare or
-          # define strlcpy while glibc already provides it, and this kernel
-          # builds tools/ with -Werror. Strip duplicate decls/defs.
-          for f in tools/objtool/exec-cmd.c tools/lib/string.c; do
-            if [ -f "$f" ]; then
-              sed -i '/strlcpy/d' "$f"
-            fi
-          done
+          # ── Fix 1: strlcpy glibc clash ──
+          # glibc 2.38+ ships strlcpy(), colliding with tools/lib/string.c.
+          # We force the __GLIBC__ guard so the kernel's weak impl is skipped.
+          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
 
-          # Do not let host-tool warnings become fatal for objtool/objcopy.
-          make modules_prepare -j$(nproc) WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
+          # ── Fix 2: build objtool FIRST ──
+          # modules_prepare doesn't always build objtool, and out-of-tree
+          # modules on 4.14+ need tools/objtool/objtool to exist.
+          make -C tools/objtool -j$(nproc) WERROR=0 2>&1 | tail -10
+
+          # ── Fix 3: prepare the rest of the tree ──
+          make modules_prepare -j$(nproc) \
+            WERROR=0 CONFIG_WERROR=n \
+            KCFLAGS=-Wno-error \
+            2>&1 | tail -20
+
+          # ── Verify ──
+          if [ ! -x tools/objtool/objtool ]; then
+            echo "ERROR: objtool missing after build"
+            exit 1
+          fi
+          echo "objtool OK"
 
       - name: Write Kbuild and inject standalone glue
         run: |
+          test -f src/main/lullaby.c || { echo "ERROR: src/main/lullaby.c missing"; exit 1; }
+          grep -q "lullaby_fops" src/main/lullaby.c || { echo "ERROR: lullaby_fops missing"; exit 1; }
+
           cat > src/main/Kbuild <<'KBUILD'
           ccflags-y := -DLULLABY_STANDALONE
           obj-m := lullaby.o
