@@ -18,12 +18,15 @@
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
+#include <unistd.h>
 
 #include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <unistd.h>
+
+/* Use kernel-width types so the struct layout matches Lullaby.c exactly. */
+#include <linux/types.h>
 
 /* ------------------------------------------------------------------ */
 /* ioctl definitions — MUST stay in sync with Lullaby.c                */
@@ -32,27 +35,31 @@
 #define LULLABY_MAGIC        'L'
 #define LULLABY_DEVICE_PATH  "/dev/lullaby"
 
+/* Per-request caps — must match LULLABY_MAX_XFER / LULLABY_MAX_VIRT_XFER */
+#define LULLABY_MAX_PHYS_XFER   (4096UL * 64UL)
+#define LULLABY_MAX_VIRT_XFER   (4096UL * 256UL)
+
 /* Physical memory request — absolute DRAM address */
 struct LullabyPhysReq {
-    uint64_t phys_addr;   /* physical address to access  */
-    uint64_t user_buf;    /* pointer cast to uint64_t    */
-    uint64_t size;        /* byte count                  */
+    __u64 phys_addr;   /* physical address to access  */
+    __u64 user_buf;    /* pointer cast to __u64       */
+    __u64 size;        /* byte count                  */
 };
 
 /* Virtual memory request — VA inside a target process */
 struct LullabyVirtReq {
-    int32_t  pid;         /* target process PID          */
-    uint32_t _pad;        /* explicit padding             */
-    uint64_t remote_addr; /* VA in target process         */
-    uint64_t user_buf;    /* pointer cast to uint64_t    */
-    uint64_t size;        /* byte count                  */
+    __s32  pid;        /* target process PID          */
+    __u32  _pad;       /* explicit padding             */
+    __u64  remote_addr;/* VA in target process         */
+    __u64  user_buf;   /* pointer cast to __u64       */
+    __u64  size;       /* byte count                  */
 };
 
 #define LULLABY_IOC_PING       _IO  (LULLABY_MAGIC, 0)
-#define LULLABY_IOC_PHYS_READ  _IOWR(LULLABY_MAGIC, 1, LullabyPhysReq)
-#define LULLABY_IOC_PHYS_WRITE _IOW (LULLABY_MAGIC, 2, LullabyPhysReq)
-#define LULLABY_IOC_VIRT_READ  _IOWR(LULLABY_MAGIC, 3, LullabyVirtReq)
-#define LULLABY_IOC_VIRT_WRITE _IOW (LULLABY_MAGIC, 4, LullabyVirtReq)
+#define LULLABY_IOC_PHYS_READ  _IOWR(LULLABY_MAGIC, 1, struct LullabyPhysReq)
+#define LULLABY_IOC_PHYS_WRITE _IOW (LULLABY_MAGIC, 2, struct LullabyPhysReq)
+#define LULLABY_IOC_VIRT_READ  _IOWR(LULLABY_MAGIC, 3, struct LullabyVirtReq)
+#define LULLABY_IOC_VIRT_WRITE _IOW (LULLABY_MAGIC, 4, struct LullabyVirtReq)
 
 /* ------------------------------------------------------------------ */
 /* C++ driver wrapper                                                   */
@@ -72,7 +79,6 @@ public:
         if (fd >= 0) return true;
         fd = ::open(LULLABY_DEVICE_PATH, O_RDWR | O_CLOEXEC);
         if (fd < 0) return false;
-        /* Verify the driver responds */
         if (::ioctl(fd, LULLABY_IOC_PING) != 0) {
             Close();
             return false;
@@ -88,32 +94,26 @@ public:
 
     /* ---- Virtual memory (cross-process) ---- */
 
-    /**
-     * ReadVirt — read `size` bytes from `remote_addr` in process `pid`
-     *            into the local buffer `out`.
-     * Returns true on success.
-     */
     bool ReadVirt(int pid, uint64_t remote_addr, void* out, uint64_t size) {
         if (fd < 0) return false;
+        if (!out || !size || size > LULLABY_MAX_VIRT_XFER) return false;
+
         LullabyVirtReq req{};
         req.pid         = pid;
         req.remote_addr = remote_addr;
-        req.user_buf    = (uint64_t)(uintptr_t)out;
+        req.user_buf    = (__u64)(uintptr_t)out;
         req.size        = size;
         return ::ioctl(fd, LULLABY_IOC_VIRT_READ, &req) == 0;
     }
 
-    /**
-     * WriteVirt — write `size` bytes from local buffer `in` to
-     *             `remote_addr` in process `pid`.
-     * Returns true on success.
-     */
     bool WriteVirt(int pid, uint64_t remote_addr, const void* in, uint64_t size) {
         if (fd < 0) return false;
+        if (!in || !size || size > LULLABY_MAX_VIRT_XFER) return false;
+
         LullabyVirtReq req{};
         req.pid         = pid;
         req.remote_addr = remote_addr;
-        req.user_buf    = (uint64_t)(uintptr_t)in;
+        req.user_buf    = (__u64)(uintptr_t)in;
         req.size        = size;
         return ::ioctl(fd, LULLABY_IOC_VIRT_WRITE, &req) == 0;
     }
@@ -134,18 +134,22 @@ public:
 
     bool ReadPhys(uint64_t phys_addr, void* out, uint64_t size) {
         if (fd < 0) return false;
+        if (!out || !size || size > LULLABY_MAX_PHYS_XFER) return false;
+
         LullabyPhysReq req{};
         req.phys_addr = phys_addr;
-        req.user_buf  = (uint64_t)(uintptr_t)out;
+        req.user_buf  = (__u64)(uintptr_t)out;
         req.size      = size;
         return ::ioctl(fd, LULLABY_IOC_PHYS_READ, &req) == 0;
     }
 
     bool WritePhys(uint64_t phys_addr, const void* in, uint64_t size) {
         if (fd < 0) return false;
+        if (!in || !size || size > LULLABY_MAX_PHYS_XFER) return false;
+
         LullabyPhysReq req{};
         req.phys_addr = phys_addr;
-        req.user_buf  = (uint64_t)(uintptr_t)in;
+        req.user_buf  = (__u64)(uintptr_t)in;
         req.size      = size;
         return ::ioctl(fd, LULLABY_IOC_PHYS_WRITE, &req) == 0;
     }
