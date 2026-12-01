@@ -3,28 +3,13 @@ name: Build Lullaby LKM
 on:
   workflow_dispatch:
     inputs:
-      source:
-        description: "Kernel source"
-        required: true
-        type: choice
-        options:
-          - "samsung-f22"
-          - "kernel.org"
-        default: "samsung-f22"
       kernel_version:
-        description: "kernel.org version (only used when source=kernel.org)"
-        required: false
-        type: string
+        description: "Exact kernel version (e.g. 4.14.186)"
+        required: true
         default: "4.14.186"
-      defconfig:
-        description: "Defconfig name (samsung-f22: f22_defconfig / defconfig; kernel.org: defconfig)"
-        required: false
-        type: string
-        default: "f22_defconfig"
       local_version:
-        description: "Optional local version suffix (e.g. -27270957)"
-        required: false
-        type: string
+        description: "Local version suffix (e.g. -27270957)"
+        required: true
         default: "-27270957"
       enable_modversions:
         description: "Enable CONFIG_MODVERSIONS"
@@ -35,7 +20,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Build (${{ github.event.inputs.source }})
+    name: Build for F22 Kernel
 
     steps:
       - name: Checkout repository
@@ -51,83 +36,36 @@ jobs:
             clang lld llvm gcc-arm-linux-gnueabihf
 
       - name: Clone Samsung F22 kernel source
-        if: ${{ github.event.inputs.source == 'samsung-f22' }}
         run: |
           git clone --depth=1 \
             https://github.com/Samsung-MT6769-Devs/kernel_samsung_f22.git \
             kernel-src
           cd kernel-src
           echo "HEAD: $(git rev-parse --short HEAD)"
-          echo "--- available defconfigs ---"
-          ls arch/arm64/configs/ | head -30
-          echo "--- any vendor toolchain references ---"
-          grep -rn "toolchain/clang" Makefile 2>/dev/null | head -5 || true
 
-      - name: Download kernel.org source
-        if: ${{ github.event.inputs.source == 'kernel.org' }}
-        run: |
-          FULL="${{ github.event.inputs.kernel_version }}"
-          MAJOR=$(echo $FULL | cut -d. -f1)
-          MINOR=$(echo $FULL | cut -d. -f2)
-          SERIES="${MAJOR}.${MINOR}"
-          case "$SERIES" in
-            3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
-            5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
-            6.1|6.6|6.12)            KORG_DIR="v6.x" ;;
-            *)                       KORG_DIR="v${MAJOR}.x" ;;
-          esac
-          URL="https://cdn.kernel.org/pub/linux/kernel/${KORG_DIR}/linux-${FULL}.tar.xz"
-          echo "Fetching $URL"
-          wget -q --show-progress "$URL" -O kernel.tar.xz
-          tar -xf kernel.tar.xz
-          mv linux-${FULL} kernel-src
-
-      - name: Patch objtool Makefile for cross-compile
-        run: |
-          cd kernel-src
-          if [ -f tools/objtool/Makefile ]; then
-            sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
-            echo "Patched objtool Makefile for ARCH=$(ARCH)"
-          fi
-
-      # ── FIX: strip hardcoded toolchain path from the Samsung tree ──
       - name: Neutralize Samsung toolchain hardcodes
-        if: ${{ github.event.inputs.source == 'samsung-f22' }}
         run: |
           cd kernel-src
-          # The F22 tree references ./toolchain/clang/.../bin/clang; replace with system clang
+          # Replace hardcoded clang path with system clang
           if grep -rn "toolchain/clang" Makefile 2>/dev/null; then
-            echo "Found hardcoded toolchain, patching..."
             sed -i 's|\./toolchain/clang/host/linux-x86/clang-r383902/bin/|/usr/bin/|g' Makefile || true
           fi
-          # Some trees put the reference in scripts/ or build.config
-          for f in scripts/Makefile.kasan scripts/Makefile.ubsan build.config.common build.config.aarch64 build.config.mtk.aarch64; do
+          for f in scripts/Makefile.kasan scripts/Makefile.ubsan build.config.common; do
             if [ -f "$f" ] && grep -q "toolchain/clang" "$f" 2>/dev/null; then
               sed -i 's|\./toolchain/clang/host/linux-x86/clang-r383902/bin/|/usr/bin/|g' "$f" || true
             fi
           done
-          # Confirm no more references
-          if grep -rn "toolchain/clang/host" . --include="Makefile*" --include="*.mk" 2>/dev/null | head -5; then
-            echo "WARN: remaining hardcodes, forcing via CC env at build time"
-          fi
 
       - name: Generate build config
         run: |
           cd kernel-src
           unset CROSS_COMPILE
           export ARCH=arm64
+          export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+                 STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+                 READELF=llvm-readelf
 
-          DEFCONFIG="${{ github.event.inputs.defconfig }}"
-          if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
-            echo "WARN: ${DEFCONFIG} not found, falling back to defconfig"
-            DEFCONFIG="defconfig"
-          fi
-          echo "Using defconfig: $DEFCONFIG"
-
-          # Use system clang for config phase too
-          make ARCH=arm64 \
-            CC=clang LD=ld.lld \
-            $DEFCONFIG
+          make ARCH=arm64 CC=clang LD=ld.lld f22_defconfig
 
           scripts/config --enable  CONFIG_MODULES
           scripts/config --enable  CONFIG_MODULE_UNLOAD
@@ -141,33 +79,27 @@ jobs:
           scripts/config --disable CONFIG_STACK_VALIDATION
           scripts/config --disable CONFIG_COMPAT_VDSO
 
-          LV="${{ github.event.inputs.local_version }}"
-          if [ -n "$LV" ]; then
-            scripts/config --set-str CONFIG_LOCALVERSION "$LV"
-          fi
+          # Set local version to match device vermagic
+          scripts/config --set-str CONFIG_LOCALVERSION "${{ github.event.inputs.local_version }}"
+
           if [ "${{ github.event.inputs.enable_modversions }}" = "true" ]; then
             scripts/config --enable CONFIG_MODVERSIONS
           else
             scripts/config --disable CONFIG_MODVERSIONS
           fi
 
-          make ARCH=arm64 \
-            CC=clang LD=ld.lld \
-            olddefconfig
+          make ARCH=arm64 CC=clang LD=ld.lld olddefconfig
 
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
-          export HOSTCC=clang
-          export HOSTCXX=clang++
-          export HOSTLD=ld.lld
+          export HOSTCC=clang HOSTCXX=clang++ HOSTLD=ld.lld
           export HOSTLDFLAGS="-fuse-ld=lld"
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error -DLIBELF_USE_DEPRECATED"
 
           if [ -d tools/objtool ]; then
-            echo "Building objtool..."
             make -C tools objtool -j$(nproc) WERROR=0 \
-              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED" 2>&1 | tail -30 || true
+              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED" 2>&1 | tail -20 || true
           fi
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
@@ -175,20 +107,20 @@ jobs:
             STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf \
             modules_prepare -j$(nproc) \
-            WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -30
+            WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
-      - name: Write Kbuild and inject standalone glue
+      - name: Write Kbuild and inject glue
         run: |
-          test -f src/main/lullaby.c || { echo "ERROR: src/main/lullaby.c missing"; exit 1; }
-          grep -q "lullaby_fops" src/main/lullaby.c || { echo "ERROR: lullaby_fops missing"; exit 1; }
+          test -f Lullaby.c || { echo "ERROR: Lullaby.c missing"; exit 1; }
+          grep -q "lullaby_fops" Lullaby.c || { echo "ERROR: lullaby_fops missing"; exit 1; }
 
-          cat > src/main/Kbuild <<'KBUILD'
+          cat > Kbuild <<'KBUILD'
           ccflags-y := -DLULLABY_STANDALONE
           obj-m := lullaby.o
           KBUILD
 
-          if ! grep -q "LULLABY_STANDALONE" src/main/lullaby.c; then
-          cat >> src/main/lullaby.c <<'PATCH'
+          if ! grep -q "LULLABY_STANDALONE" Lullaby.c; then
+          cat >> Lullaby.c <<'PATCH'
 
           /* ----- Standalone module glue (CI build only) ----- */
           #ifdef LULLABY_STANDALONE
@@ -253,20 +185,20 @@ jobs:
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf \
-            M=$(pwd)/src/main \
+            M=$(pwd) \
             modules \
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
       - name: Verify output
         run: |
-          ls -lh src/main/lullaby.ko
-          file src/main/lullaby.ko
-          modinfo src/main/lullaby.ko
+          ls -lh lullaby.ko
+          file lullaby.ko
+          modinfo lullaby.ko
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lullaby-${{ github.event.inputs.source }}-arm64
-          path: src/main/lullaby.ko
+          name: lullaby-f22-${{ github.event.inputs.kernel_version }}-arm64
+          path: lullaby.ko
           retention-days: 30
