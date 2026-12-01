@@ -20,7 +20,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Build for F22 Kernel
+    name: Build for kernel ${{ github.event.inputs.kernel_version }}
 
     steps:
       - name: Checkout repository
@@ -33,38 +33,55 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev wget cpio pahole dwarves python3 \
             rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            clang lld llvm gcc-arm-linux-gnueabihf
+            clang lld llvm
 
-      - name: Clone Samsung F22 kernel source
+      - name: Setup cross-compiler
         run: |
-          git clone --depth=1 \
-            https://github.com/Samsung-MT6769-Devs/kernel_samsung_f22.git \
-            kernel-src
-          cd kernel-src
-          echo "HEAD: $(git rev-parse --short HEAD)"
+          echo "ARCH=arm64" >> $GITHUB_ENV
+          echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
 
-      - name: Neutralize Samsung toolchain hardcodes
+      - name: Resolve kernel series
+        id: resolve
+        run: |
+          FULL="${{ github.event.inputs.kernel_version }}"
+          MAJOR=$(echo $FULL | cut -d. -f1)
+          MINOR=$(echo $FULL | cut -d. -f2)
+          SERIES="${MAJOR}.${MINOR}"
+
+          echo "full=$FULL" >> $GITHUB_OUTPUT
+          case "$SERIES" in
+            3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
+            5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
+            6.1|6.6|6.12)            KORG_DIR="v6.x" ;;
+            *)                       KORG_DIR="v${MAJOR}.x" ;;
+          esac
+          echo "korg_dir=$KORG_DIR" >> $GITHUB_OUTPUT
+
+      - name: Download kernel source
+        run: |
+          FULL="${{ steps.resolve.outputs.full }}"
+          DIR="${{ steps.resolve.outputs.korg_dir }}"
+          URL="https://cdn.kernel.org/pub/linux/kernel/${DIR}/linux-${FULL}.tar.xz"
+          echo "Fetching $URL"
+          wget -q --show-progress "$URL" -O kernel.tar.xz
+          tar -xf kernel.tar.xz
+          mv linux-${FULL} kernel-src
+
+      - name: Patch objtool Makefile for cross-compile
         run: |
           cd kernel-src
-          if grep -rn "toolchain/clang" Makefile 2>/dev/null; then
-            sed -i 's|\./toolchain/clang/host/linux-x86/clang-r383902/bin/|/usr/bin/|g' Makefile || true
+          if [ -f tools/objtool/Makefile ]; then
+            sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
+            echo "Patched objtool Makefile for ARCH=$(ARCH)"
           fi
-          for f in scripts/Makefile.kasan scripts/Makefile.ubsan build.config.common; do
-            if [ -f "$f" ] && grep -q "toolchain/clang" "$f" 2>/dev/null; then
-              sed -i 's|\./toolchain/clang/host/linux-x86/clang-r383902/bin/|/usr/bin/|g' "$f" || true
-            fi
-          done
 
       - name: Generate build config
         run: |
           cd kernel-src
           unset CROSS_COMPILE
           export ARCH=arm64
-          export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-                 STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-                 READELF=llvm-readelf
 
-          make ARCH=arm64 CC=clang LD=ld.lld f22_defconfig
+          make ARCH=arm64 CC=clang LD=ld.lld defconfig
 
           scripts/config --enable  CONFIG_MODULES
           scripts/config --enable  CONFIG_MODULE_UNLOAD
@@ -78,7 +95,10 @@ jobs:
           scripts/config --disable CONFIG_STACK_VALIDATION
           scripts/config --disable CONFIG_COMPAT_VDSO
 
-          scripts/config --set-str CONFIG_LOCALVERSION "${{ github.event.inputs.local_version }}"
+          LV="${{ github.event.inputs.local_version }}"
+          if [ -n "$LV" ]; then
+            scripts/config --set-str CONFIG_LOCALVERSION "$LV"
+          fi
 
           if [ "${{ github.event.inputs.enable_modversions }}" = "true" ]; then
             scripts/config --enable CONFIG_MODVERSIONS
@@ -107,30 +127,24 @@ jobs:
             modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
-      - name: Locate Lullaby.c and prepare Kbuild
-        id: locate
+      - name: Verify Lullaby.c exists
         run: |
-          # Find Lullaby.c or lullaby.c anywhere in the repo
-          SRC=$(find . -maxdepth 3 -type f \( -iname "Lullaby.c" -o -iname "lullaby.c" \) | head -n 1)
-          if [ -z "$SRC" ]; then
-            echo "ERROR: Lullaby.c or lullaby.c not found in repository."
-            echo "Please add the file to the root, src/, or src/main/"
+          if [ ! -f "Lullaby.c" ]; then
+            echo "ERROR: Lullaby.c not found at repository root."
+            echo "Please ensure the file is named Lullaby.c and is in the root directory."
             exit 1
           fi
-          MODULE_DIR=$(dirname "$SRC")
-          echo "Found source at: $SRC"
-          echo "Module directory: $MODULE_DIR"
-          echo "module_dir=$MODULE_DIR" >> $GITHUB_OUTPUT
-          
-          # Create Kbuild in that directory
-          cat > "$MODULE_DIR/Kbuild" <<'KBUILD'
+          echo "Found Lullaby.c"
+
+      - name: Write Kbuild and inject glue
+        run: |
+          cat > Kbuild <<'KBUILD'
           ccflags-y := -DLULLABY_STANDALONE
           obj-m := lullaby.o
           KBUILD
-          
-          # Inject standalone glue if not present
-          if ! grep -q "LULLABY_STANDALONE" "$SRC"; then
-          cat >> "$SRC" <<'PATCH'
+
+          if ! grep -q "LULLABY_STANDALONE" Lullaby.c; then
+          cat >> Lullaby.c <<'PATCH'
 
           /* ----- Standalone module glue (CI build only) ----- */
           #ifdef LULLABY_STANDALONE
@@ -189,28 +203,26 @@ jobs:
 
       - name: Build kernel module
         run: |
-          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
           set -x
           make -C kernel-src \
             ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf \
-            M="$(pwd)/$MODULE_DIR" \
+            M=$(pwd) \
             modules \
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
       - name: Verify output
         run: |
-          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
-          ls -lh "$MODULE_DIR/lullaby.ko"
-          file "$MODULE_DIR/lullaby.ko"
-          modinfo "$MODULE_DIR/lullaby.ko"
+          ls -lh lullaby.ko
+          file lullaby.ko
+          modinfo lullaby.ko
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lullaby-f22-${{ github.event.inputs.kernel_version }}-arm64
-          path: ${{ steps.locate.outputs.module_dir }}/lullaby.ko
+          name: lullaby-ko-${{ github.event.inputs.kernel_version }}-arm64
+          path: lullaby.ko
           retention-days: 30
