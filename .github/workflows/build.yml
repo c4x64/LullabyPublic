@@ -127,24 +127,45 @@ jobs:
             modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
-      - name: Verify Lullaby.c exists
+      - name: Verify lullaby.c exists
         run: |
-          if [ ! -f "Lullaby.c" ]; then
-            echo "ERROR: Lullaby.c not found at repository root."
-            echo "Please ensure the file is named Lullaby.c and is in the root directory."
+          # Try the known path first, then fall back to a search
+          if [ -f "src/main/lullaby.c" ]; then
+            SRC="src/main/lullaby.c"
+          elif [ -f "src/main/Lullaby.c" ]; then
+            SRC="src/main/Lullaby.c"
+          elif [ -f "lullaby.c" ]; then
+            SRC="lullaby.c"
+          elif [ -f "Lullaby.c" ]; then
+            SRC="Lullaby.c"
+          else
+            SRC=$(find . -maxdepth 4 -type f \( -iname "lullaby.c" \) | head -n 1)
+          fi
+
+          if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
+            echo "ERROR: lullaby.c not found anywhere in the repository."
+            echo "Searched: src/main/lullaby.c, lullaby.c, and a recursive find."
+            echo "Tree listing:"
+            find . -maxdepth 3 -type f -name "*.c" | head -20
             exit 1
           fi
-          echo "Found Lullaby.c"
+          echo "Found source: $SRC"
+          echo "src_path=$SRC" >> $GITHUB_OUTPUT
+          echo "module_dir=$(dirname "$SRC")" >> $GITHUB_OUTPUT
+        id: locate
 
       - name: Write Kbuild and inject glue
         run: |
-          cat > Kbuild <<'KBUILD'
+          SRC="${{ steps.locate.outputs.src_path }}"
+          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
+
+          cat > "$MODULE_DIR/Kbuild" <<'KBUILD'
           ccflags-y := -DLULLABY_STANDALONE
           obj-m := lullaby.o
           KBUILD
 
-          if ! grep -q "LULLABY_STANDALONE" Lullaby.c; then
-          cat >> Lullaby.c <<'PATCH'
+          if ! grep -q "LULLABY_STANDALONE" "$SRC"; then
+          cat >> "$SRC" <<'PATCH'
 
           /* ----- Standalone module glue (CI build only) ----- */
           #ifdef LULLABY_STANDALONE
@@ -203,26 +224,28 @@ jobs:
 
       - name: Build kernel module
         run: |
+          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
           set -x
           make -C kernel-src \
             ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf \
-            M=$(pwd) \
+            M="$(pwd)/$MODULE_DIR" \
             modules \
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
       - name: Verify output
         run: |
-          ls -lh lullaby.ko
-          file lullaby.ko
-          modinfo lullaby.ko
+          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
+          ls -lh "$MODULE_DIR/lullaby.ko"
+          file "$MODULE_DIR/lullaby.ko"
+          modinfo "$MODULE_DIR/lullaby.ko"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lullaby-ko-${{ github.event.inputs.kernel_version }}-arm64
-          path: lullaby.ko
+          path: ${{ steps.locate.outputs.module_dir }}/lullaby.ko
           retention-days: 30
