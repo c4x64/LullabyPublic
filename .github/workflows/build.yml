@@ -46,7 +46,6 @@ jobs:
       - name: Neutralize Samsung toolchain hardcodes
         run: |
           cd kernel-src
-          # Replace hardcoded clang path with system clang
           if grep -rn "toolchain/clang" Makefile 2>/dev/null; then
             sed -i 's|\./toolchain/clang/host/linux-x86/clang-r383902/bin/|/usr/bin/|g' Makefile || true
           fi
@@ -79,7 +78,6 @@ jobs:
           scripts/config --disable CONFIG_STACK_VALIDATION
           scripts/config --disable CONFIG_COMPAT_VDSO
 
-          # Set local version to match device vermagic
           scripts/config --set-str CONFIG_LOCALVERSION "${{ github.event.inputs.local_version }}"
 
           if [ "${{ github.event.inputs.enable_modversions }}" = "true" ]; then
@@ -109,18 +107,30 @@ jobs:
             modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
-      - name: Write Kbuild and inject glue
+      - name: Locate Lullaby.c and prepare Kbuild
+        id: locate
         run: |
-          test -f Lullaby.c || { echo "ERROR: Lullaby.c missing"; exit 1; }
-          grep -q "lullaby_fops" Lullaby.c || { echo "ERROR: lullaby_fops missing"; exit 1; }
-
-          cat > Kbuild <<'KBUILD'
+          # Find Lullaby.c or lullaby.c anywhere in the repo
+          SRC=$(find . -maxdepth 3 -type f \( -iname "Lullaby.c" -o -iname "lullaby.c" \) | head -n 1)
+          if [ -z "$SRC" ]; then
+            echo "ERROR: Lullaby.c or lullaby.c not found in repository."
+            echo "Please add the file to the root, src/, or src/main/"
+            exit 1
+          fi
+          MODULE_DIR=$(dirname "$SRC")
+          echo "Found source at: $SRC"
+          echo "Module directory: $MODULE_DIR"
+          echo "module_dir=$MODULE_DIR" >> $GITHUB_OUTPUT
+          
+          # Create Kbuild in that directory
+          cat > "$MODULE_DIR/Kbuild" <<'KBUILD'
           ccflags-y := -DLULLABY_STANDALONE
           obj-m := lullaby.o
           KBUILD
-
-          if ! grep -q "LULLABY_STANDALONE" Lullaby.c; then
-          cat >> Lullaby.c <<'PATCH'
+          
+          # Inject standalone glue if not present
+          if ! grep -q "LULLABY_STANDALONE" "$SRC"; then
+          cat >> "$SRC" <<'PATCH'
 
           /* ----- Standalone module glue (CI build only) ----- */
           #ifdef LULLABY_STANDALONE
@@ -179,26 +189,28 @@ jobs:
 
       - name: Build kernel module
         run: |
+          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
           set -x
           make -C kernel-src \
             ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf \
-            M=$(pwd) \
+            M="$(pwd)/$MODULE_DIR" \
             modules \
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
       - name: Verify output
         run: |
-          ls -lh lullaby.ko
-          file lullaby.ko
-          modinfo lullaby.ko
+          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
+          ls -lh "$MODULE_DIR/lullaby.ko"
+          file "$MODULE_DIR/lullaby.ko"
+          modinfo "$MODULE_DIR/lullaby.ko"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lullaby-f22-${{ github.event.inputs.kernel_version }}-arm64
-          path: lullaby.ko
+          path: ${{ steps.locate.outputs.module_dir }}/lullaby.ko
           retention-days: 30
