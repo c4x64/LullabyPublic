@@ -220,29 +220,27 @@ jobs:
           echo "=== before ==="
           modinfo "$KO" | grep vermagic || true
 
-          OBJCOPY_BIN="llvm-objcopy"
-          command -v "$OBJCOPY_BIN" >/dev/null || OBJCOPY_BIN="aarch64-linux-gnu-objcopy"
-
-          "$OBJCOPY_BIN" --dump-section .modinfo=modinfo.bin "$KO"
-
-          python3 - <<'PYEOF'
+          # In-place patch the null-padded vermagic slot in .modinfo.
+          # NOTE: can't use objcopy --remove-section=.modinfo — .debug_info
+          # has a relocation against it. Rewriting same-length bytes is safe.
+          python3 - "$KO" <<'PYEOF'
           import sys
+          ko = sys.argv[1]
           target = b"vermagic=4.14.186-27270957 SMP preempt mod_unload modversions aarch64"
-          data   = open("modinfo.bin", "rb").read()
-          start  = data.find(b"vermagic=")
-          if start < 0: sys.exit("vermagic not found")
-          end    = data.find(b"\x00", start)
-          old    = end - start
-          if len(target) > old: sys.exit(f"target longer than slot: {len(target)} > {old}")
-          out = data[:start] + target.ljust(old, b"\x00") + data[end:]
-          open("modinfo_patched.bin","wb").write(out)
+          data = bytearray(open(ko, "rb").read())
+          start = data.find(b"vermagic=")
+          if start < 0:
+              sys.exit("vermagic not found in .modinfo")
+          end = data.find(b"\x00", start)
+          if end < 0:
+              sys.exit("vermagic slot not null-terminated")
+          old = end - start
+          if len(target) > old:
+              sys.exit(f"target longer than slot: {len(target)} > {old}")
+          data[start:end] = target.ljust(old, b"\x00")
+          open(ko, "wb").write(data)
           print(f"patched {old}b slot with {len(target)}b vermagic")
           PYEOF
-
-          "$OBJCOPY_BIN" \
-            --remove-section=.modinfo \
-            --add-section=.modinfo=modinfo_patched.bin \
-            "$KO"
 
           echo "=== after ==="
           ACTUAL=$(modinfo "$KO" | awk '/^vermagic:/{sub(/^vermagic:[ \t]*/,""); print}')
