@@ -54,7 +54,8 @@ jobs:
           make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC=aarch64-linux-gnu-gcc gki_defconfig
           make -C "$KERNEL_SRC" -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=aarch64-linux-gnu-gcc modules_prepare
+            CC=aarch64-linux-gnu-gcc KBUILD_HOSTCFLAGS="-Wno-error" HOSTCFLAGS="-Wno-error" \
+            CONFIG_DEBUG_INFO_BTF=n CONFIG_DEBUG_INFO_BTF_MODULES=n modules_prepare
           echo "KERNEL_SRC=$KERNEL_SRC" >> "$GITHUB_ENV"
 
       - name: Build lullaby.ko (arm64 GKI)
@@ -62,7 +63,8 @@ jobs:
           set -euo pipefail
           make -C "$KERNEL_SRC" M="$GITHUB_WORKSPACE" \
             ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc \
-            KBUILD_MODPOST_WARN=1 KCFLAGS="-Wno-error" modules
+            KBUILD_MODPOST_WARN=1 KCFLAGS="-Wno-error" \
+            CONFIG_DEBUG_INFO_BTF=n CONFIG_DEBUG_INFO_BTF_MODULES=n modules
 
       - name: Verify lullaby.ko
         run: |
