@@ -13,7 +13,7 @@ permissions:
 jobs:
   f22:
     name: Build lullaby.ko for Samsung Galaxy F22 (SM-E225F)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
 
     steps:
@@ -42,9 +42,11 @@ jobs:
             CC=aarch64-linux-gnu-gcc exynos850_defconfig 2>/dev/null || \
           make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC=aarch64-linux-gnu-gcc defconfig
+          # match device vermagic: 4.14.186-27270957
+          scripts/config --file "$KERNEL_SRC/.config" --disable CONFIG_LOCALVERSION_AUTO || true
           make -C "$KERNEL_SRC" -j"$(nproc)" ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc \
-            prepare scripts modules_prepare
+            LOCALVERSION=-27270957 prepare scripts modules_prepare
           echo "KERNEL_SRC=$KERNEL_SRC" >> "$GITHUB_ENV"
 
       - name: Build lullaby.ko (arm64, F22)
