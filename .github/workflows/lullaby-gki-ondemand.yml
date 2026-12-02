@@ -54,7 +54,7 @@ jobs:
           make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC=aarch64-linux-gnu-gcc gki_defconfig
           make -C "$KERNEL_SRC" -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=aarch64-linux-gnu-gcc KBUILD_HOSTCFLAGS="-Wno-error" HOSTCFLAGS="-Wno-error" \
+            CC=aarch64-linux-gnu-gcc KBUILD_HOSTCFLAGS="-Wno-error -std=gnu11" HOSTCFLAGS="-Wno-error -std=gnu11" \
             CONFIG_DEBUG_INFO_BTF=n CONFIG_DEBUG_INFO_BTF_MODULES=n modules_prepare
           echo "KERNEL_SRC=$KERNEL_SRC" >> "$GITHUB_ENV"
 
