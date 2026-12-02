@@ -3,6 +3,10 @@ name: Build Lullaby LKM (F22)
 on:
   workflow_dispatch:
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,46 +18,45 @@ jobs:
 
       - name: Install dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
-            libncurses-dev wget cpio pahole dwarves python3 \
+            libncurses-dev wget curl cpio pahole dwarves python3 \
             rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             clang lld llvm
 
-      - name: Setup cross-compiler
+      - name: Download linux-4.14.186
         run: |
-          echo "ARCH=arm64" >> $GITHUB_ENV
-          echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
-
-      - name: Download linux-4.14.186 from kernel.org
-        run: |
-          URL="https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.14.186.tar.xz"
-          echo "Fetching $URL"
-          wget -q --show-progress "$URL" -O kernel.tar.xz
+          set -euo pipefail
+          wget -q --show-progress \
+            https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.14.186.tar.xz \
+            -O kernel.tar.xz
           tar -xf kernel.tar.xz
           mv linux-4.14.186 kernel-src
 
-      - name: Patch arm64 Makefile — strip -mcmodel=large for clang
+      - name: Patch kernel source for clang build
         run: |
+          set -euo pipefail
           cd kernel-src
-          # clang rejects -mcmodel=large without -fno-pic on arm64
-          # for module builds we just drop it; modules use -fpic by default anyway
-          sed -i 's/-mcmodel=large//' arch/arm64/Makefile || true
-          echo "Patched arch/arm64/Makefile"
 
-      - name: Patch objtool Makefile for cross-compile
-        run: |
-          cd kernel-src
+          # 1. strip -mcmodel=large — clang rejects it without -fno-pic
+          sed -i 's/-mcmodel=large//g' arch/arm64/Makefile
+
+          # 2. objtool cross-compile fix
           if [ -f tools/objtool/Makefile ]; then
             sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
-            echo "Patched objtool Makefile for ARCH=arm64"
           fi
 
-      - name: Generate build config (exact F22 vermagic)
+          # 3. force integrated assembler so host /usr/bin/as is never invoked
+          #    NOTE: kernel 4.14 has no LLVM=1 support (added in 4.18), so we
+          #    pass clang/lld/llvm-* explicitly on every make invocation.
+          sed -i '/^KBUILD_CFLAGS\s*:=/a KBUILD_CFLAGS += -fintegrated-as' Makefile
+
+      - name: Generate .config (exact F22 vermagic)
         run: |
+          set -euo pipefail
           cd kernel-src
-          export ARCH=arm64
 
           make ARCH=arm64 CC=clang LD=ld.lld defconfig
 
@@ -62,84 +65,81 @@ jobs:
           scripts/config --enable  CONFIG_KALLSYMS
           scripts/config --enable  CONFIG_PROC_FS
           scripts/config --enable  CONFIG_MMU
-          scripts/config --enable  CONFIG_HIGHMEM
           scripts/config --enable  CONFIG_SMP
           scripts/config --enable  CONFIG_PREEMPT
+          scripts/config --enable  CONFIG_MODVERSIONS
           scripts/config --disable CONFIG_MODULE_SIG
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
           scripts/config --disable CONFIG_STACK_VALIDATION
           scripts/config --disable CONFIG_COMPAT_VDSO
-
           scripts/config --set-str CONFIG_LOCALVERSION "-27270957"
-          scripts/config --enable  CONFIG_MODVERSIONS
 
           make ARCH=arm64 CC=clang LD=ld.lld olddefconfig
 
-      - name: Build kernel headers + generate Module.symvers
+      - name: modules_prepare (headers + scripts)
         run: |
+          set -euo pipefail
           cd kernel-src
-          export HOSTCC=clang
-          export HOSTCXX=clang++
-          export HOSTLD=ld.lld
-          export HOSTLDFLAGS="-fuse-ld=lld"
-          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error -DLIBELF_USE_DEPRECATED"
 
-          # Build objtool (best-effort, non-fatal)
-          if [ -d tools/objtool ]; then
-            make -C tools objtool -j$(nproc) WERROR=0 \
-              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED -D__GLIBC__=1 -Wno-use-after-free" 2>&1 | tail -20 || true
-          fi
+          export HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld
 
-          # modules_prepare gets headers + scripts ready
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+          make ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf \
-            modules_prepare -j$(nproc) \
-            WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -30
+            modules_prepare -j"$(nproc)" \
+            WERROR=0 CONFIG_WERROR=n
 
-          # modules_prepare alone does NOT generate Module.symvers for MODVERSIONS
-          # we must run a full vmlinux build to get it — but that takes too long.
-          # instead: generate an empty-but-valid symvers file so modpost doesn't abort.
-          # the vermagic patch later forces the exact string anyway.
-          if [ ! -f Module.symvers ]; then
-            touch Module.symvers
-            echo "Created empty Module.symvers"
-          fi
+          # empty symvers satisfies modpost existence check
+          # (full vmlinux build not feasible in CI for symbol CRC generation)
+          [ -f Module.symvers ] || touch Module.symvers
+          echo "Module.symvers ready"
 
       - name: Locate lullaby.c
         id: locate
         run: |
-          if [ -f "src/main/lullaby.c" ]; then
-            SRC="src/main/lullaby.c"
-          elif [ -f "lullaby.c" ]; then
-            SRC="lullaby.c"
-          else
-            SRC=$(find . -maxdepth 4 -type f -iname "lullaby.c" | head -n 1)
+          set -euo pipefail
+          SRC=""
+          for p in "src/main/lullaby.c" "lullaby.c"; do
+            if [ -f "$p" ]; then SRC="$p"; break; fi
+          done
+          if [ -z "$SRC" ]; then
+            SRC=$(find . -maxdepth 4 -name "lullaby.c" -not -path "./kernel-src/*" | head -1)
           fi
           if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
-            echo "ERROR: lullaby.c not found"
-            exit 1
+            echo "ERROR: lullaby.c not found"; exit 1
           fi
+          echo "src_path=$SRC" >> "$GITHUB_OUTPUT"
+          echo "module_dir=$(dirname "$SRC")" >> "$GITHUB_OUTPUT"
           echo "Found: $SRC"
-          echo "src_path=$SRC" >> $GITHUB_OUTPUT
-          echo "module_dir=$(dirname "$SRC")" >> $GITHUB_OUTPUT
 
-      - name: Write Kbuild and inject glue
+      - name: Write Kbuild
         run: |
-          SRC="${{ steps.locate.outputs.src_path }}"
+          set -euo pipefail
           MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
-
-          cat > "$MODULE_DIR/Kbuild" <<'KBUILD'
-          ccflags-y := -DLULLABY_STANDALONE -Wno-error
+          # -include forces linux/sched/task.h which carries get/put_task_struct;
+          # on 4.14 it isn't pulled in transitively by sched.h alone
+          cat > "$MODULE_DIR/Kbuild" <<'EOF'
+          ccflags-y := \
+            -DLULLABY_STANDALONE \
+            -Wno-error \
+            -include linux/sched/task.h
           obj-m := lullaby.o
-          KBUILD
+          EOF
+          cat "$MODULE_DIR/Kbuild"
 
-          if ! grep -q "LULLABY_STANDALONE" "$SRC"; then
-            cat >> "$SRC" <<'PATCH'
+      - name: Inject standalone glue into lullaby.c
+        run: |
+          set -euo pipefail
+          SRC="${{ steps.locate.outputs.src_path }}"
+          if grep -q "LULLABY_STANDALONE" "$SRC"; then
+            echo "glue already present"; exit 0
+          fi
+          cat >> "$SRC" <<'EOF'
 
-          /* ----- Standalone module glue (CI build only) ----- */
+          /* ── standalone CI glue ──────────────────────────────────── */
           #ifdef LULLABY_STANDALONE
           static dev_t        lullaby_devno;
           static struct cdev  lullaby_cdev;
@@ -147,8 +147,7 @@ jobs:
 
           static int __init lullaby_standalone_init(void)
           {
-              int ret;
-              ret = lullaby_init();
+              int ret = lullaby_init();
               if (ret) return ret;
 
               ret = alloc_chrdev_region(&lullaby_devno, 0, 1, LULLABY_DEV_NAME);
@@ -170,7 +169,7 @@ jobs:
               }
 
               device_create(lullaby_class, NULL, lullaby_devno, NULL, LULLABY_DEV_NAME);
-              pr_info("lullaby: standalone init OK, major=%d\n", MAJOR(lullaby_devno));
+              pr_info("lullaby: standalone init OK major=%d\n", MAJOR(lullaby_devno));
               return 0;
           }
 
@@ -188,81 +187,82 @@ jobs:
 
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("c4x64");
-          MODULE_DESCRIPTION("Lullaby — phys/virt memory R/W (standalone CI build)");
+          MODULE_DESCRIPTION("Lullaby phys/virt memory R/W");
           MODULE_VERSION("1.0");
           #endif /* LULLABY_STANDALONE */
-          PATCH
-          fi
+          EOF
 
       - name: Build kernel module
         run: |
-          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
+          set -euo pipefail
           KDIR="$(pwd)/kernel-src"
-          MDIR="$(pwd)/$MODULE_DIR"
+          MDIR="$(pwd)/${{ steps.locate.outputs.module_dir }}"
 
-          set -x
+          export HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld
+
           make -C "$KDIR" \
             ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=clang \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            STRIP=llvm-strip \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
             READELF=llvm-readelf \
             M="$MDIR" \
             modules \
-            -j$(nproc) \
-            WERROR=0 \
-            CONFIG_WERROR=n \
-            KBUILD_MODPOST_WARN=1
+            -j"$(nproc)" \
+            WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
-      - name: Verify and patch vermagic to exact F22 match
+          test -f "$MDIR/lullaby.ko"
+          echo "lullaby.ko built"
+
+      - name: Patch vermagic to exact F22 string
         run: |
-          MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
-          KO="$MODULE_DIR/lullaby.ko"
+          set -euo pipefail
+          KO="${{ steps.locate.outputs.module_dir }}/lullaby.ko"
           TARGET="4.14.186-27270957 SMP preempt mod_unload modversions aarch64"
 
-          echo "== modinfo before patch =="
-          modinfo "$KO" | grep -i vermagic || true
+          echo "=== before ==="
+          modinfo "$KO" | grep vermagic || true
 
-          objcopy --dump-section .modinfo=modinfo.bin "$KO"
+          OBJCOPY_BIN="llvm-objcopy"
+          command -v "$OBJCOPY_BIN" >/dev/null || OBJCOPY_BIN="aarch64-linux-gnu-objcopy"
+
+          "$OBJCOPY_BIN" --dump-section .modinfo=modinfo.bin "$KO"
 
           python3 - <<'PYEOF'
           import sys
           target = b"vermagic=4.14.186-27270957 SMP preempt mod_unload modversions aarch64"
-          data = open("modinfo.bin", "rb").read()
-          start = data.find(b"vermagic=")
-          if start == -1:
-              sys.exit("vermagic not found in .modinfo")
-          end = data.find(b"\x00", start)
-          old_len = end - start
-          if len(target) > old_len:
-              sys.exit(f"target too long: {len(target)} > {old_len}")
-          patched = data[:start] + target.ljust(old_len, b"\x00") + data[end:]
-          open("modinfo_patched.bin", "wb").write(patched)
-          print(f"Patched vermagic: {old_len} bytes -> {len(target)} bytes (padded)")
+          data   = open("modinfo.bin", "rb").read()
+          start  = data.find(b"vermagic=")
+          if start < 0: sys.exit("vermagic not found")
+          end    = data.find(b"\x00", start)
+          old    = end - start
+          if len(target) > old: sys.exit(f"target longer than slot: {len(target)} > {old}")
+          out = data[:start] + target.ljust(old, b"\x00") + data[end:]
+          open("modinfo_patched.bin","wb").write(out)
+          print(f"patched {old}b slot with {len(target)}b vermagic")
           PYEOF
 
-          objcopy \
+          "$OBJCOPY_BIN" \
             --remove-section=.modinfo \
-            --add-section .modinfo=modinfo_patched.bin \
+            --add-section=.modinfo=modinfo_patched.bin \
             "$KO"
 
-          echo "== modinfo after patch =="
-          ACTUAL=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
-          echo "Actual : $ACTUAL"
-          echo "Target : $TARGET"
-
+          echo "=== after ==="
+          ACTUAL=$(modinfo "$KO" | awk '/^vermagic:/{sub(/^vermagic:[ \t]*/,""); print}')
           if [ "$ACTUAL" != "$TARGET" ]; then
-            echo "ERROR: vermagic still does not match"
-            exit 1
+            echo "MISMATCH: actual='$ACTUAL' target='$TARGET'"; exit 1
           fi
-          echo "Vermagic matches exactly"
+          echo "vermagic OK"
 
-      - name: Upload artifact
+      - name: Verify module
+        run: |
+          set -euo pipefail
+          KO="${{ steps.locate.outputs.module_dir }}/lullaby.ko"
+          modinfo "$KO"
+          file "$KO" 2>/dev/null || true
+
+      - name: Upload
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: lullaby-ko-f22-arm64
