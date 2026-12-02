@@ -113,18 +113,15 @@ jobs:
 
           make ARCH=arm64 CC=clang LD=ld.lld olddefconfig
 
-      - name: Build kernel headers (modules_prepare)
+     - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
-          # Fix glibc strlcpy clash for host tools
+          # ... existing HOSTCFLAGS ...
           export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
-          export HOSTCC=clang HOSTCXX=clang++ HOSTLD=ld.lld
-          export HOSTLDFLAGS="-fuse-ld=lld"
 
-          # Fix objtool deprecation warnings (elf_getshstrndx)
           if [ -d tools/objtool ]; then
             make -C tools objtool -j$(nproc) WERROR=0 \
-              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED -D__GLIBC__=1" 2>&1 | tail -20 || true
+              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED -D__GLIBC__=1 -Wno-use-after-free" 2>&1 | tail -20 || true
           fi
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
