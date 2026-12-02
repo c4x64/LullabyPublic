@@ -35,30 +35,25 @@ jobs:
           tar -xf kernel.tar.xz
           mv linux-4.14.186 kernel-src
 
-      - name: Patch kernel source for clang build
+      - name: Patch kernel source
         run: |
           set -euo pipefail
           cd kernel-src
 
-          # 1. strip -mcmodel=large — clang rejects it without -fno-pic
+          # strip -mcmodel=large for module builds (safer for relocatable objs)
           sed -i 's/-mcmodel=large//g' arch/arm64/Makefile
 
-          # 2. objtool cross-compile fix
+          # objtool cross-compile fix (kernel 4.14)
           if [ -f tools/objtool/Makefile ]; then
             sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
           fi
-
-          # 3. NOTE: kernel 4.14 has no LLVM=1 support (added in 4.18), so we
-          #    pass clang/lld/llvm-* explicitly on every make invocation.
-          #    clang uses its integrated assembler by default; .S files use
-          #    CROSS_COMPILE as (aarch64-linux-gnu-as, from binutils-aarch64-linux-gnu).
 
       - name: Generate .config (exact F22 vermagic)
         run: |
           set -euo pipefail
           cd kernel-src
 
-          make ARCH=arm64 CC=clang LD=ld.lld defconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc LD=aarch64-linux-gnu-ld defconfig
 
           scripts/config --enable  CONFIG_MODULES
           scripts/config --enable  CONFIG_MODULE_UNLOAD
@@ -75,20 +70,21 @@ jobs:
           scripts/config --disable CONFIG_COMPAT_VDSO
           scripts/config --set-str CONFIG_LOCALVERSION "-27270957"
 
-          make ARCH=arm64 CC=clang LD=ld.lld olddefconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc LD=aarch64-linux-gnu-ld olddefconfig
 
       - name: modules_prepare (headers + scripts)
         run: |
           set -euo pipefail
           cd kernel-src
 
-          export HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld
+          export HOSTCC=gcc HOSTCXX=g++
 
           make ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            READELF=llvm-readelf \
+            CC=aarch64-linux-gnu-gcc LD=aarch64-linux-gnu-ld \
+            AS=aarch64-linux-gnu-as AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm \
+            STRIP=aarch64-linux-gnu-strip OBJCOPY=aarch64-linux-gnu-objcopy \
+            OBJDUMP=aarch64-linux-gnu-objdump READELF=aarch64-linux-gnu-readelf \
             modules_prepare -j"$(nproc)" \
             WERROR=0 CONFIG_WERROR=n
 
@@ -198,14 +194,15 @@ jobs:
           KDIR="$(pwd)/kernel-src"
           MDIR="$(pwd)/${{ steps.locate.outputs.module_dir }}"
 
-          export HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld
+          export HOSTCC=gcc HOSTCXX=g++
 
           make -C "$KDIR" \
             ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            READELF=llvm-readelf \
+            CC=aarch64-linux-gnu-gcc LD=aarch64-linux-gnu-ld \
+            AS=aarch64-linux-gnu-as AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm \
+            STRIP=aarch64-linux-gnu-strip OBJCOPY=aarch64-linux-gnu-objcopy \
+            OBJDUMP=aarch64-linux-gnu-objdump READELF=aarch64-linux-gnu-readelf \
             M="$MDIR" \
             modules \
             -j"$(nproc)" \
