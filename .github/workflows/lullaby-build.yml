@@ -1,0 +1,66 @@
+name: Lullaby Standalone Build
+
+# Single-driver lullaby.ko. Same .ko loads driver scheme, no other drivers.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-run:
+    name: Build & smoke-load lullaby.ko
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kernel headers and build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            build-essential make bc bison flex libssl-dev libelf-dev \
+            linux-headers-$(uname -r) \
+            || sudo apt-get install -y linux-headers-generic
+
+      - name: Build lullaby.ko
+        run: |
+          KDIR="/lib/modules/$(uname -r)/build"
+          echo "KDIR=$KDIR"
+          test -d "$KDIR"
+          make KDIR="$KDIR" 2>&1 | tee build.log
+          # fail if the compiler emitted warnings/errors against our file
+          ! grep -E 'lullaby\.c.*(warning|error)' build.log
+
+      - name: Verify module
+        run: |
+          test -f lullaby.ko
+          file lullaby.ko
+          ls -la lullaby.ko
+          nm lullaby.ko | grep -E ' (lullaby_init|lullaby_exit|lullaby_fops)$'
+
+      - name: Upload lullaby artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lullaby-module
+          path: lullaby.ko
+          retention-days: 30
+
+      - name: Smoke test - standalone load/run/unload
+        run: |
+          set -e
+          sudo insmod lullaby.ko
+          # device node created by the module itself
+          for i in 1 2 3 4 5; do [ -e /dev/device0000 ] && break; sleep 1; done
+          ls -l /dev/device0000
+          test -e /dev/device0000
+          test -d /sys/class/deadr/device0000
+          sudo rmmod lullaby
+          test ! -e /dev/device0000
+          sudo dmesg | tail -n 20 | grep -i lullaby || true
+          echo "standalone load/run/unload OK"

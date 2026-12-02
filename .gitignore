@@ -1,0 +1,18 @@
+# kernel build artifacts
+*.ko
+*.o
+*.mod
+*.mod.c
+*.mod.o
+*.d
+*.order
+*.symvers
+.*.cmd
+.modules.*
+.tmp_versions/
+Module.symvers
+modules.order
+
+*.md
+!README.md
+.DS_Store
