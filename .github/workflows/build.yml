@@ -48,10 +48,10 @@ jobs:
             sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
           fi
 
-          # 3. force integrated assembler so host /usr/bin/as is never invoked
-          #    NOTE: kernel 4.14 has no LLVM=1 support (added in 4.18), so we
+          # 3. NOTE: kernel 4.14 has no LLVM=1 support (added in 4.18), so we
           #    pass clang/lld/llvm-* explicitly on every make invocation.
-          sed -i '/^KBUILD_CFLAGS\s*:=/a KBUILD_CFLAGS += -fintegrated-as' Makefile
+          #    clang uses its integrated assembler by default; .S files use
+          #    CROSS_COMPILE as (aarch64-linux-gnu-as, from binutils-aarch64-linux-gnu).
 
       - name: Generate .config (exact F22 vermagic)
         run: |
