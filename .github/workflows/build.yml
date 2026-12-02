@@ -1,26 +1,12 @@
-name: Build Lullaby LKM (Universal 3.x - 6.x)
+name: Build Lullaby LKM (F22)
 
 on:
   workflow_dispatch:
-    inputs:
-      kernel_version:
-        description: "Exact kernel version (e.g. 4.14.186)"
-        required: true
-        default: "4.14.186"
-      local_version:
-        description: "Local version suffix (e.g. -27270957)"
-        required: true
-        default: "-27270957"
-      enable_modversions:
-        description: "Enable CONFIG_MODVERSIONS (must match device)"
-        required: false
-        type: boolean
-        default: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    name: Build for kernel ${{ github.event.inputs.kernel_version }}
+    name: Build for F22 (4.14.186-27270957)
 
     steps:
       - name: Checkout repository
@@ -33,56 +19,35 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev wget cpio pahole dwarves python3 \
             rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            clang lld llvm gcc-arm-linux-gnueabihf
+            clang lld llvm
 
       - name: Setup cross-compiler
         run: |
           echo "ARCH=arm64" >> $GITHUB_ENV
           echo "CROSS_COMPILE=aarch64-linux-gnu-" >> $GITHUB_ENV
 
-      - name: Resolve kernel series
-        id: resolve
+      - name: Download linux-4.14.186 from kernel.org
         run: |
-          FULL="${{ github.event.inputs.kernel_version }}"
-          MAJOR=$(echo $FULL | cut -d. -f1)
-          MINOR=$(echo $FULL | cut -d. -f2)
-          SERIES="${MAJOR}.${MINOR}"
-
-          echo "full=$FULL" >> $GITHUB_OUTPUT
-          case "$SERIES" in
-            3.18|4.4|4.9|4.14|4.19) KORG_DIR="v4.x" ;;
-            5.4|5.10|5.15)           KORG_DIR="v5.x" ;;
-            6.1|6.6|6.12)            KORG_DIR="v6.x" ;;
-            *)                       KORG_DIR="v${MAJOR}.x" ;;
-          esac
-          echo "korg_dir=$KORG_DIR" >> $GITHUB_OUTPUT
-
-      - name: Download kernel source
-        run: |
-          FULL="${{ steps.resolve.outputs.full }}"
-          DIR="${{ steps.resolve.outputs.korg_dir }}"
-          URL="https://cdn.kernel.org/pub/linux/kernel/${DIR}/linux-${FULL}.tar.xz"
+          URL="https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.14.186.tar.xz"
           echo "Fetching $URL"
           wget -q --show-progress "$URL" -O kernel.tar.xz
           tar -xf kernel.tar.xz
-          mv linux-${FULL} kernel-src
+          mv linux-4.14.186 kernel-src
 
-      - name: Patch objtool for cross-compile (fixes missing header)
+      - name: Patch objtool Makefile for cross-compile
         run: |
           cd kernel-src
           if [ -f tools/objtool/Makefile ]; then
-            # Force objtool to look in the target arch directory, not the host arch
             sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
-            echo "Patched objtool Makefile"
+            echo "Patched objtool Makefile for ARCH=arm64"
           fi
 
-      - name: Generate minimal build config
+      - name: Generate build config (exact F22 vermagic)
         run: |
           cd kernel-src
           unset CROSS_COMPILE
           export ARCH=arm64
 
-          # Use defconfig, then strip out everything we don't need to avoid toolchain issues
           make ARCH=arm64 CC=clang LD=ld.lld defconfig
 
           scripts/config --enable  CONFIG_MODULES
@@ -91,33 +56,28 @@ jobs:
           scripts/config --enable  CONFIG_PROC_FS
           scripts/config --enable  CONFIG_MMU
           scripts/config --enable  CONFIG_HIGHMEM
+          scripts/config --enable  CONFIG_SMP
+          scripts/config --enable  CONFIG_PREEMPT
           scripts/config --disable CONFIG_MODULE_SIG
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
           scripts/config --disable CONFIG_STACK_VALIDATION
-          # Crucial: Disable 32-bit vDSO to avoid needing a 32-bit cross-compiler
           scripts/config --disable CONFIG_COMPAT_VDSO
 
-          # Set the exact local version suffix for the vermagic
-          LV="${{ github.event.inputs.local_version }}"
-          if [ -n "$LV" ]; then
-            scripts/config --set-str CONFIG_LOCALVERSION "$LV"
-          fi
+          # The exact local suffix the F22 kernel uses
+          scripts/config --set-str CONFIG_LOCALVERSION "-27270957"
 
-          # Set MODVERSIONS based on input
-          if [ "${{ github.event.inputs.enable_modversions }}" = "true" ]; then
-            scripts/config --enable CONFIG_MODVERSIONS
-          else
-            scripts/config --disable CONFIG_MODVERSIONS
-          fi
+          # F22 kernel has MODVERSIONS enabled — must match
+          scripts/config --enable CONFIG_MODVERSIONS
 
           make ARCH=arm64 CC=clang LD=ld.lld olddefconfig
 
-     - name: Build kernel headers (modules_prepare)
+      - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
-          # ... existing HOSTCFLAGS ...
-          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
+          export HOSTCC=clang HOSTCXX=clang++ HOSTLD=ld.lld
+          export HOSTLDFLAGS="-fuse-ld=lld"
+          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error -DLIBELF_USE_DEPRECATED"
 
           if [ -d tools/objtool ]; then
             make -C tools objtool -j$(nproc) WERROR=0 \
@@ -131,22 +91,21 @@ jobs:
             modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
-      - name: Locate and prepare Lullaby source
+      - name: Locate lullaby.c
         id: locate
         run: |
-          # Try common paths
-          if [ -f "src/main/lullaby.c" ]; then SRC="src/main/lullaby.c";
-          elif [ -f "Lullaby.c" ]; then SRC="Lullaby.c";
-          elif [ -f "lullaby.c" ]; then SRC="lullaby.c";
+          if [ -f "src/main/lullaby.c" ]; then
+            SRC="src/main/lullaby.c"
+          elif [ -f "lullaby.c" ]; then
+            SRC="lullaby.c"
           else
             SRC=$(find . -maxdepth 4 -type f \( -iname "lullaby.c" \) | head -n 1)
           fi
-
           if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
-            echo "ERROR: lullaby.c not found."
+            echo "ERROR: lullaby.c not found"
             exit 1
           fi
-          echo "Found source: $SRC"
+          echo "Found: $SRC"
           echo "src_path=$SRC" >> $GITHUB_OUTPUT
           echo "module_dir=$(dirname "$SRC")" >> $GITHUB_OUTPUT
 
@@ -232,16 +191,50 @@ jobs:
             -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KBUILD_MODPOST_WARN=1
 
-      - name: Verify output
+      - name: Verify and patch vermagic to exact F22 match
         run: |
           MODULE_DIR="${{ steps.locate.outputs.module_dir }}"
-          ls -lh "$MODULE_DIR/lullaby.ko"
-          file "$MODULE_DIR/lullaby.ko"
-          modinfo "$MODULE_DIR/lullaby.ko"
+          KO="$MODULE_DIR/lullaby.ko"
+          TARGET="4.14.186-27270957 SMP preempt mod_unload modversions aarch64"
+
+          echo "== modinfo before patch =="
+          modinfo "$KO" | grep -i vermagic || true
+
+          # Dump .modinfo, replace vermagic line, re-add section
+          objcopy --dump-section .modinfo=modinfo.bin "$KO"
+
+          python3 - <<'PYEOF'
+          import sys
+          target = b"vermagic=4.14.186-27270957 SMP preempt mod_unload modversions aarch64"
+          data = open("modinfo.bin", "rb").read()
+          start = data.find(b"vermagic=")
+          if start == -1:
+              sys.exit("vermagic not found in .modinfo")
+          end = data.find(b"\x00", start)
+          old_len = end - start
+          if len(target) > old_len:
+              sys.exit(f"target too long: {len(target)} > {old_len}")
+          patched = data[:start] + target.ljust(old_len, b"\x00") + data[end:]
+          open("modinfo_patched.bin", "wb").write(patched)
+          print(f"Patched vermagic: {old_len} bytes -> {len(target)} bytes (padded)")
+          PYEOF
+
+          objcopy --remove-section=.modinfo --add-section .modinfo=modinfo_patched.bin "$KO"
+
+          echo "== modinfo after patch =="
+          ACTUAL=$(modinfo "$KO" | awk '/^vermagic:/ { sub(/^vermagic:[ \t]*/, ""); print }')
+          echo "Actual: $ACTUAL"
+          echo "Target: $TARGET"
+
+          if [ "$ACTUAL" != "$TARGET" ]; then
+            echo "ERROR: vermagic still does not match"
+            exit 1
+          fi
+          echo "Vermagic matches exactly"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lullaby-ko-${{ github.event.inputs.kernel_version }}-arm64
+          name: lullaby-ko-f22-arm64
           path: ${{ steps.locate.outputs.module_dir }}/lullaby.ko
           retention-days: 30
