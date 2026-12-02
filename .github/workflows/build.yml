@@ -1,4 +1,4 @@
-name: Build Lullaby LKM
+name: Build Lullaby LKM (Universal 3.x - 6.x)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ on:
         required: true
         default: "-27270957"
       enable_modversions:
-        description: "Enable CONFIG_MODVERSIONS"
+        description: "Enable CONFIG_MODVERSIONS (must match device)"
         required: false
         type: boolean
         default: true
@@ -33,7 +33,7 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev wget cpio pahole dwarves python3 \
             rsync kmod git gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            clang lld llvm
+            clang lld llvm gcc-arm-linux-gnueabihf
 
       - name: Setup cross-compiler
         run: |
@@ -67,20 +67,22 @@ jobs:
           tar -xf kernel.tar.xz
           mv linux-${FULL} kernel-src
 
-      - name: Patch objtool Makefile for cross-compile
+      - name: Patch objtool for cross-compile (fixes missing header)
         run: |
           cd kernel-src
           if [ -f tools/objtool/Makefile ]; then
+            # Force objtool to look in the target arch directory, not the host arch
             sed -i 's|\$(HOSTARCH)|\$(ARCH)|g' tools/objtool/Makefile
-            echo "Patched objtool Makefile for ARCH=$(ARCH)"
+            echo "Patched objtool Makefile"
           fi
 
-      - name: Generate build config
+      - name: Generate minimal build config
         run: |
           cd kernel-src
           unset CROSS_COMPILE
           export ARCH=arm64
 
+          # Use defconfig, then strip out everything we don't need to avoid toolchain issues
           make ARCH=arm64 CC=clang LD=ld.lld defconfig
 
           scripts/config --enable  CONFIG_MODULES
@@ -93,13 +95,16 @@ jobs:
           scripts/config --disable CONFIG_MODULE_SIG_FORCE
           scripts/config --disable CONFIG_DEBUG_INFO_BTF
           scripts/config --disable CONFIG_STACK_VALIDATION
+          # Crucial: Disable 32-bit vDSO to avoid needing a 32-bit cross-compiler
           scripts/config --disable CONFIG_COMPAT_VDSO
 
+          # Set the exact local version suffix for the vermagic
           LV="${{ github.event.inputs.local_version }}"
           if [ -n "$LV" ]; then
             scripts/config --set-str CONFIG_LOCALVERSION "$LV"
           fi
 
+          # Set MODVERSIONS based on input
           if [ "${{ github.event.inputs.enable_modversions }}" = "true" ]; then
             scripts/config --enable CONFIG_MODVERSIONS
           else
@@ -111,13 +116,15 @@ jobs:
       - name: Build kernel headers (modules_prepare)
         run: |
           cd kernel-src
+          # Fix glibc strlcpy clash for host tools
+          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error"
           export HOSTCC=clang HOSTCXX=clang++ HOSTLD=ld.lld
           export HOSTLDFLAGS="-fuse-ld=lld"
-          export HOSTCFLAGS="-D__GLIBC__=1 -Wno-error -DLIBELF_USE_DEPRECATED"
 
+          # Fix objtool deprecation warnings (elf_getshstrndx)
           if [ -d tools/objtool ]; then
             make -C tools objtool -j$(nproc) WERROR=0 \
-              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED" 2>&1 | tail -20 || true
+              HOSTCFLAGS="-DLIBELF_USE_DEPRECATED -D__GLIBC__=1" 2>&1 | tail -20 || true
           fi
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
@@ -127,32 +134,24 @@ jobs:
             modules_prepare -j$(nproc) \
             WERROR=0 CONFIG_WERROR=n KCFLAGS=-Wno-error 2>&1 | tail -20
 
-      - name: Verify lullaby.c exists
+      - name: Locate and prepare Lullaby source
+        id: locate
         run: |
-          # Try the known path first, then fall back to a search
-          if [ -f "src/main/lullaby.c" ]; then
-            SRC="src/main/lullaby.c"
-          elif [ -f "src/main/Lullaby.c" ]; then
-            SRC="src/main/Lullaby.c"
-          elif [ -f "lullaby.c" ]; then
-            SRC="lullaby.c"
-          elif [ -f "Lullaby.c" ]; then
-            SRC="Lullaby.c"
+          # Try common paths
+          if [ -f "src/main/lullaby.c" ]; then SRC="src/main/lullaby.c";
+          elif [ -f "Lullaby.c" ]; then SRC="Lullaby.c";
+          elif [ -f "lullaby.c" ]; then SRC="lullaby.c";
           else
             SRC=$(find . -maxdepth 4 -type f \( -iname "lullaby.c" \) | head -n 1)
           fi
 
           if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
-            echo "ERROR: lullaby.c not found anywhere in the repository."
-            echo "Searched: src/main/lullaby.c, lullaby.c, and a recursive find."
-            echo "Tree listing:"
-            find . -maxdepth 3 -type f -name "*.c" | head -20
+            echo "ERROR: lullaby.c not found."
             exit 1
           fi
           echo "Found source: $SRC"
           echo "src_path=$SRC" >> $GITHUB_OUTPUT
           echo "module_dir=$(dirname "$SRC")" >> $GITHUB_OUTPUT
-        id: locate
 
       - name: Write Kbuild and inject glue
         run: |
