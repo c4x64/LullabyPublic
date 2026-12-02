@@ -59,6 +59,10 @@ jobs:
           # tolerate optional host-tool steps (resolve_btfids); required generated headers must exist
           test -f "$KERNEL_SRC/include/generated/autoconf.h"
           test -d "$KERNEL_SRC/scripts/mod"
+          # external module link needs scripts/module.lds
+          make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=aarch64-linux-gnu-gcc scripts >/dev/null 2>&1 || true
+          test -f "$KERNEL_SRC/scripts/module.lds"
           echo "KERNEL_SRC=$KERNEL_SRC" >> "$GITHUB_ENV"
 
       - name: Build lullaby.ko (arm64 GKI)
