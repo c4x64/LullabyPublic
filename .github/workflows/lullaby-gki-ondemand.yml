@@ -1,0 +1,77 @@
+name: Lullaby On-Demand - Android GKI
+
+# Manual ("on demand") build of standalone lullaby.ko for Android GKI kernels (arm64).
+# Same .ko loads driver scheme, no other drivers.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gki:
+    name: GKI ${{ matrix.kernel }} (${{ matrix.branch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: "5.10"
+            branch: "android12-5.10-lts"
+          - kernel: "5.15"
+            branch: "android13-5.15-lts"
+          - kernel: "6.1"
+            branch: "android14-6.1-lts"
+          - kernel: "6.6"
+            branch: "android15-6.6-lts"
+          - kernel: "6.12"
+            branch: "android16-6.12-lts"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GKI build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc binutils-aarch64-linux-gnu bison clang dwarves flex \
+            gcc-aarch64-linux-gnu lld llvm make libelf-dev libssl-dev
+          clang --version
+          ld.lld --version
+
+      - name: Prepare Android GKI kernel source
+        env:
+          KERNEL_BRANCH: ${{ matrix.branch }}
+        run: |
+          set -euo pipefail
+          KERNEL_SRC="$RUNNER_TEMP/kernel_common-${{ matrix.kernel }}"
+          git clone --depth 1 --single-branch --branch "$KERNEL_BRANCH" \
+            https://github.com/aosp-mirror/kernel_common.git "$KERNEL_SRC"
+          echo "kernel commit: $(git -C "$KERNEL_SRC" rev-parse HEAD)"
+          make -C "$KERNEL_SRC" ARCH=arm64 LLVM=1 gki_defconfig
+          make -C "$KERNEL_SRC" -j"$(nproc)" ARCH=arm64 LLVM=1 modules_prepare
+          echo "KERNEL_SRC=$KERNEL_SRC" >> "$GITHUB_ENV"
+
+      - name: Build lullaby.ko (arm64 GKI)
+        run: |
+          set -euo pipefail
+          make -C "$KERNEL_SRC" M="$GITHUB_WORKSPACE" \
+            ARCH=arm64 LLVM=1 KBUILD_MODPOST_WARN=1 KCFLAGS="-Wno-error" modules
+
+      - name: Verify lullaby.ko
+        run: |
+          test -f lullaby.ko
+          file lullaby.ko
+          aarch64-linux-gnu-readelf -h lullaby.ko | grep -E 'Class|Machine'
+          aarch64-linux-gnu-readelf -h lullaby.ko | grep -q 'AArch64'
+          nm lullaby.ko | grep -E ' (lullaby_init|lullaby_exit|lullaby_fops)$'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lullaby-gki-${{ matrix.kernel }}
+          path: lullaby.ko
+          retention-days: 30

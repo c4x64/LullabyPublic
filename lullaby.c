@@ -58,6 +58,9 @@ const struct file_operations lullaby_fops = {
     .llseek = default_llseek,
 };
 
+int lullaby_init(void);
+void lullaby_exit(void);
+
 int lullaby_init(void) { return 0; }
 void lullaby_exit(void) { }
 

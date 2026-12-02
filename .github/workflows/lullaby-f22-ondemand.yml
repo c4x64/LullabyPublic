@@ -1,0 +1,71 @@
+name: Lullaby On-Demand - Samsung F22
+
+# Manual ("on demand") build of standalone lullaby.ko for
+# Samsung Galaxy F22 (SM-E225F, Exynos 850, Android 13, kernel 4.14.186-27270957, arm64).
+# Same .ko loads driver scheme, no other drivers.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  f22:
+    name: Build lullaby.ko for Samsung Galaxy F22 (SM-E225F)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu make bc bison flex libssl-dev libelf-dev \
+            device-tree-compiler
+
+      - name: Prepare F22 kernel source (4.14.186-27270957, Exynos 850)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch android-4.14-stable \
+            https://github.com/SamsungOpenSource/kernel-exynos850.git \
+            "$RUNNER_TEMP/f22-kernel" 2>/dev/null || \
+          git clone --depth 1 --branch v4.14.186 \
+            https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+            "$RUNNER_TEMP/f22-kernel"
+
+          KERNEL_SRC="$RUNNER_TEMP/f22-kernel"
+          make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=aarch64-linux-gnu-gcc exynos850_defconfig 2>/dev/null || \
+          make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=aarch64-linux-gnu-gcc defconfig
+          make -C "$KERNEL_SRC" -j"$(nproc)" ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc \
+            prepare scripts modules_prepare
+          echo "KERNEL_SRC=$KERNEL_SRC" >> "$GITHUB_ENV"
+
+      - name: Build lullaby.ko (arm64, F22)
+        run: |
+          set -euo pipefail
+          make -C "$KERNEL_SRC" M="$GITHUB_WORKSPACE" \
+            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc \
+            KCFLAGS="-Wno-error" LOCALVERSION=-27270957 modules
+
+      - name: Verify lullaby.ko
+        run: |
+          test -f lullaby.ko
+          file lullaby.ko
+          aarch64-linux-gnu-readelf -h lullaby.ko | grep -E 'Class|Machine'
+          aarch64-linux-gnu-readelf -h lullaby.ko | grep -q 'AArch64'
+          nm lullaby.ko | grep -E ' (lullaby_init|lullaby_exit|lullaby_fops)$'
+          ls -lh lullaby.ko
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lullaby-f22-standalone
+          path: lullaby.ko
+          retention-days: 30
