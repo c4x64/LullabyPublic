@@ -188,10 +188,10 @@ struct lullaby_state {
 };
 
 /* ------------------------------------------------------------------ */
-/* Advanced features (4.14+ only)                                     */
+/* Advanced features (5.15+ only)                                     */
 /* ------------------------------------------------------------------ */
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
 
 #define LULLABY_MAX_SG_ENTRIES 256
 #define LULLABY_MAX_RING_ENTRIES (1 << 20)
