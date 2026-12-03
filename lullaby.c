@@ -685,7 +685,7 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
             return -EFAULT;
 
         if (req.flags & 1) {  /* GUP virtual */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
             return -ENOTTY;
 #else
             if (!st->target_mm)
@@ -764,7 +764,7 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
     return ret;
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
 static int lullaby_mmap(struct file *filp, struct vm_area_struct *vma)
 {
     return -ENOTTY;
