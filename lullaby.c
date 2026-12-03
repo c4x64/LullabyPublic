@@ -29,8 +29,12 @@
 #include <linux/highmem.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
+#else
+#include <linux/sched.h>  /* get_task_mm, mmput, find_task_by_vpid */
+#endif
 #include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/mutex.h>
