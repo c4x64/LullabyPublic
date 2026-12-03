@@ -39,10 +39,10 @@ log "kernel source=$KERNEL_SRC"
 # Toolchain
 # ---------------------------------------------------------------------------
 MAKE_ARGS=(ARCH=arm64)
-HOSTCFLAGS_VALUE="-Wno-error"
-case "$SERIES" in
-    3.18|4.4|4.9) HOSTCFLAGS_VALUE="$HOSTCFLAGS_VALUE -fcommon" ;;
-esac
+# -fcommon: 3.18/4.4/4.9/4.14/4.19-era scripts/dtc defines yylloc in both
+# lexer and parser; GCC 10+ defaults to -fno-common.  -Wno-error: do not let
+# host-tool warnings break modern GCC builds of old kernels.
+HOSTCFLAGS_VALUE="-Wno-error -fcommon"
 
 case "$TOOLCHAIN" in
     clang11)
@@ -112,6 +112,15 @@ if [ ! -d "$KERNEL_SRC/.git" ]; then
     esac
 fi
 log "kernel commit: $(git -C "$KERNEL_SRC" rev-parse HEAD)"
+
+# Very early 3.18 tags predate compiler-gcc11.h but their compiler-gcc.h
+# blindly includes linux/compiler-gccN.h for __GNUC__.  Fall back to the
+# GCC5 header, which is what later 3.18 tags do.
+if [ ! -f "$KERNEL_SRC/include/linux/compiler-gcc11.h" ] && \
+   [ -f "$KERNEL_SRC/include/linux/compiler-gcc5.h" ]; then
+    cp "$KERNEL_SRC/include/linux/compiler-gcc5.h" \
+       "$KERNEL_SRC/include/linux/compiler-gcc11.h"
+fi
 
 # ---------------------------------------------------------------------------
 # Configuration helpers
@@ -202,9 +211,20 @@ make -C "$KERNEL_SRC" -j"$(nproc)" "${MAKE_ARGS[@]}" \
 # ---------------------------------------------------------------------------
 # Build the external module
 # ---------------------------------------------------------------------------
+# GCC 11 cannot emit `-mcmodel=large -fPIC` for arm64.  Old kernels append
+# -mcmodel=large to KBUILD_CFLAGS_MODULE for Cortex-A53 erratum 843419 / PLTs.
+# CFLAGS_MODULE is appended last, so override with small code model for this
+# trivial module.  Vermagic is unaffected.
+MODULE_CFLAGS=
+if [ "$KIND" = "nongki" ]; then
+    case "$SERIES" in
+        3.18|4.4|4.9|4.14|4.19) MODULE_CFLAGS=-mcmodel=small ;;
+    esac
+fi
+
 log "building lullaby.ko"
 make -C "$KERNEL_SRC" M="$WORKSPACE" "${MAKE_ARGS[@]}" \
-    KBUILD_MODPOST_WARN=1 KCFLAGS="-Wno-error" modules
+    KBUILD_MODPOST_WARN=1 KCFLAGS="-Wno-error" CFLAGS_MODULE="$MODULE_CFLAGS" modules
 
 KO="$WORKSPACE/lullaby.ko"
 test -f "$KO"
