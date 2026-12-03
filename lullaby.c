@@ -140,7 +140,7 @@ static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long sta
 }
 #endif
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+/* Use kmap/kunmap for all versions - reliable and no type issues */
 static inline void *lullaby_kmap_page(struct page *page)
 {
     return kmap(page);
@@ -149,16 +149,6 @@ static inline void lullaby_kunmap_page(struct page *page)
 {
     kunmap(page);
 }
-#else
-static inline void *lullaby_kmap_page(struct page *page)
-{
-    return kmap_local_page(page);
-}
-static inline void lullaby_kunmap_page(struct page *page)
-{
-    kunmap_local(page);
-}
-#endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0)
 static inline struct task_struct *lullaby_find_task_by_vpid(pid_t nr)
