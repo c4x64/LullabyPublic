@@ -171,7 +171,29 @@ case "$KIND" in
 esac
 
 log "resolving configuration"
-make -C "$KERNEL_SRC" "${MAKE_ARGS[@]}" olddefconfig
+resolve_config() {
+    if make -C "$KERNEL_SRC" "${MAKE_ARGS[@]}" olddefconfig; then
+        return 0
+    fi
+    # 3.18 and 4.4 predate olddefconfig; oldconfig with empty answers takes
+    # the default for every new symbol.
+    log "olddefconfig is unavailable; using oldconfig defaults"
+    set +o pipefail
+    yes "" | make -C "$KERNEL_SRC" "${MAKE_ARGS[@]}" oldconfig
+    local rc=$?
+    set -o pipefail
+    return "$rc"
+}
+resolve_config
+
+grep -q '^CONFIG_MODULES=y' "$KERNEL_SRC/.config" || {
+    echo "CONFIG_MODULES is not enabled in the resolved config" >&2
+    exit 1
+}
+grep -q '^CONFIG_MODVERSIONS=y' "$KERNEL_SRC/.config" || {
+    echo "CONFIG_MODVERSIONS is not enabled in the resolved config" >&2
+    exit 1
+}
 
 log "preparing kernel headers (modules_prepare only)"
 make -C "$KERNEL_SRC" -j"$(nproc)" "${MAKE_ARGS[@]}" \
