@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* MinSDK: 5.10 (GKI 5.10+) */
+/* MinSDK: 3.18 (3.18+) */
 /*
- * Lullaby - standalone kernel module, absolute physical address R/W.
+ * Lullaby - standalone kernel module, physical R/W + GUP virtual reads.
  *
  * Single-driver keep of the monolithic ".ko loads driver" scheme:
  *   insmod lullaby.ko [dev_base=0]
  *     -> alloc_chrdev_region + class + cdev + device node
  *     -> /dev/device0000   (LULLABY_DEVICE_FMT, first node index dev_base)
- *   read/write at file offset = absolute physical address
+ *   read/write at file offset = absolute physical address (legacy)
+ *   ioctl: GUP virtual reads, scatter-gather, mmap ring buffer
  *   rmmod lullaby
  *
  * No other drivers: nothing besides lullaby_fops is registered.
@@ -27,6 +28,7 @@
 #include <linux/mm.h>
 #include <linux/highmem.h>
 #include <linux/pid.h>
+#include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/mman.h>
@@ -73,10 +75,6 @@ struct lullaby_attach_req {
     __u32 reserved[6];
 };
 
-struct lullaby_detach_req {
-    __u32 reserved[8];
-};
-
 struct lullaby_rw_req {
     __u64 addr;    /* physical address (legacy) or virtual address (GUP) */
     __u64 buf;     /* userspace buffer pointer */
@@ -113,7 +111,7 @@ struct lullaby_ring_req {
     __u32 entry_size;          /* bytes per ring entry */
     __u32 flags;
     __u32 reserved[5];
-};
+}
 
 /* ------------------------------------------------------------------ */
 /* internal driver state                                              */
@@ -173,12 +171,76 @@ static inline u32 lullaby_ring_next(u32 idx, u32 mask)
 }
 
 /* ------------------------------------------------------------------ */
+/* Compatibility helpers for older kernels                             */
+/* ------------------------------------------------------------------ */
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+/* get_user_pages_remote not available; use get_user_pages with FOLL_REMOTE */
+static int lullaby_get_user_pages(struct mm_struct *mm, unsigned long start,
+                                  unsigned long nr_pages, unsigned int gup_flags,
+                                  struct page **pages, struct vm_area_struct **vmas)
+{
+    return get_user_pages((struct task_struct *)mm, mm, start, nr_pages,
+                          gup_flags, pages, vmas, NULL);
+}
+#else
+static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long start,
+                                         unsigned long nr_pages, unsigned int gup_flags,
+                                         struct page **pages, struct vm_area_struct **vmas)
+{
+    return get_user_pages_remote(mm, start, nr_pages, gup_flags, pages, vmas, NULL);
+}
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+static inline void *lullaby_kmap_page(struct page *page)
+{
+    return kmap(page);
+}
+static inline void lullaby_kunmap_page(struct page *page)
+{
+    kunmap(page);
+}
+#else
+static inline void *lullaby_kmap_page(struct page *page)
+{
+    return kmap_local_page(page);
+}
+static inline void lullaby_kunmap_page(struct page *page)
+{
+    kunmap_local(page);
+}
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0)
+static inline struct task_struct *lullaby_find_task_by_vpid(pid_t nr)
+{
+    return find_task_by_vpid(nr);
+}
+static inline struct pid *lullaby_find_vpid(pid_t nr)
+{
+    struct task_struct *t = find_task_by_vpid(nr);
+    return t ? get_task_pid(t, PIDTYPE_PID) : NULL;
+}
+#else
+static inline struct task_struct *lullaby_find_task_by_vpid(pid_t nr)
+{
+    struct pid *pid = find_vpid(nr);
+    return pid ? pid_task(pid, PIDTYPE_PID) : NULL;
+}
+static inline struct pid *lullaby_find_vpid(pid_t nr)
+{
+    return find_vpid(nr);
+}
+#endif
+
+/* ------------------------------------------------------------------ */
 /* GUP helpers                                                        */
 /* ------------------------------------------------------------------ */
 
 static int lullaby_gup_read(struct mm_struct *mm, u64 vaddr, void *kbuf, size_t len)
 {
-    struct page *pages[LULLABY_MAX_SG_ENTRIES];
+    struct page *pages[1];
     unsigned long addr = (unsigned long)vaddr;
     unsigned long end = addr + len;
     size_t done = 0;
@@ -191,17 +253,16 @@ static int lullaby_gup_read(struct mm_struct *mm, u64 vaddr, void *kbuf, size_t 
         unsigned long page_addr = addr & PAGE_MASK;
         unsigned long offset = addr & ~PAGE_MASK;
         size_t chunk = min(len - done, PAGE_SIZE - offset);
-        int npages;
 
-        npages = get_user_pages_remote(mm, page_addr, 1,
-                                       FOLL_REMOTE | FOLL_FORCE,
-                                       pages, NULL, NULL);
-        if (npages <= 0)
-            return npages ?: -EFAULT;
+        ret = lullaby_get_user_pages(mm, page_addr, 1,
+                                     FOLL_REMOTE | FOLL_FORCE,
+                                     pages, NULL);
+        if (ret <= 0)
+            return ret ?: -EFAULT;
 
-        void *kva = kmap_local_page(pages[0]);
+        void *kva = lullaby_kmap_page(pages[0]);
         memcpy((u8 *)kbuf + done, kva + offset, chunk);
-        kunmap_local(kva);
+        lullaby_kunmap_page(pages[0]);
         put_page(pages[0]);
 
         addr += chunk;
@@ -212,7 +273,7 @@ static int lullaby_gup_read(struct mm_struct *mm, u64 vaddr, void *kbuf, size_t 
 
 static int lullaby_gup_write(struct mm_struct *mm, u64 vaddr, const void *kbuf, size_t len)
 {
-    struct page *pages[LULLABY_MAX_SG_ENTRIES];
+    struct page *pages[1];
     unsigned long addr = (unsigned long)vaddr;
     unsigned long end = addr + len;
     size_t done = 0;
@@ -225,17 +286,16 @@ static int lullaby_gup_write(struct mm_struct *mm, u64 vaddr, const void *kbuf, 
         unsigned long page_addr = addr & PAGE_MASK;
         unsigned long offset = addr & ~PAGE_MASK;
         size_t chunk = min(len - done, PAGE_SIZE - offset);
-        int npages;
 
-        npages = get_user_pages_remote(mm, page_addr, 1,
-                                       FOLL_REMOTE | FOLL_FORCE | FOLL_WRITE,
-                                       pages, NULL, NULL);
-        if (npages <= 0)
-            return npages ?: -EFAULT;
+        ret = lullaby_get_user_pages(mm, page_addr, 1,
+                                     FOLL_REMOTE | FOLL_FORCE | FOLL_WRITE,
+                                     pages, NULL);
+        if (ret <= 0)
+            return ret ?: -EFAULT;
 
-        void *kva = kmap_local_page(pages[0]);
+        void *kva = lullaby_kmap_page(pages[0]);
         memcpy(kva + offset, (const u8 *)kbuf + done, chunk);
-        kunmap_local(kva);
+        lullaby_kunmap_page(pages[0]);
         set_page_dirty_lock(pages[0]);
         put_page(pages[0]);
 
@@ -478,40 +538,6 @@ static ssize_t lullaby_write(struct file *f, const char __user *buf, size_t n, l
     return n;
 }
 
-const struct file_operations lullaby_fops = {
-    .owner = THIS_MODULE,
-    .read  = lullaby_read,
-    .write = lullaby_write,
-    .llseek = default_llseek,
-    .unlocked_ioctl = lullaby_ioctl,
-    .mmap = lullaby_mmap,
-    .poll = lullaby_poll,
-    .release = lullaby_release,
-};
-
-int lullaby_init(void);
-void lullaby_exit(void);
-
-int lullaby_init(void) { return 0; }
-void lullaby_exit(void) { }
-
-/* ------------------------------------------------------------------ */
-/* standalone loader (same scheme as the monolithic loader, 1 driver) */
-/* ------------------------------------------------------------------ */
-
-static dev_t lullaby_devno;
-static struct class *lullaby_class;
-static struct cdev lullaby_cdev;
-static struct device *lullaby_device;
-
-static unsigned int dev_base;
-module_param(dev_base, uint, 0444);
-MODULE_PARM_DESC(dev_base, "First /dev node number (default 0)");
-
-/* ------------------------------------------------------------------ */
-/* ioctl handler                                                      */
-/* ------------------------------------------------------------------ */
-
 static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     struct lullaby_state *st = filp->private_data;
@@ -535,19 +561,25 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
             return -EBUSY;
 
         rcu_read_lock();
-        pid_struct = find_vpid(req.pid);
+        pid_struct = lullaby_find_vpid(req.pid);
         task = pid_struct ? pid_task(pid_struct, PIDTYPE_PID) : NULL;
         if (task)
             get_task_struct(task);
         rcu_read_unlock();
 
-        if (!task)
+        if (!task) {
+            if (pid_struct)
+                put_pid(pid_struct);
             return -ESRCH;
+        }
 
         mm = get_task_mm(task);
         put_task_struct(task);
-        if (!mm)
+        if (!mm) {
+            if (pid_struct)
+                put_pid(pid_struct);
             return -ESRCH;
+        }
 
         st->target_mm = mm;
         st->target_pid_struct = pid_struct;
@@ -772,7 +804,7 @@ static int lullaby_open(struct inode *inode, struct file *filp)
     return 0;
 }
 
-/* replace the static fops with one that has our new callbacks */
+/* full fops with all callbacks */
 static const struct file_operations lullaby_fops_full = {
     .owner = THIS_MODULE,
     .read  = lullaby_read,
@@ -784,6 +816,25 @@ static const struct file_operations lullaby_fops_full = {
     .open = lullaby_open,
     .release = lullaby_release,
 };
+
+int lullaby_init(void);
+void lullaby_exit(void);
+
+int lullaby_init(void) { return 0; }
+void lullaby_exit(void) { }
+
+/* ------------------------------------------------------------------ */
+/* standalone loader (same scheme as the monolithic loader, 1 driver) */
+/* ------------------------------------------------------------------ */
+
+static dev_t lullaby_devno;
+static struct class *lullaby_class;
+static struct cdev lullaby_cdev;
+static struct device *lullaby_device;
+
+static unsigned int dev_base;
+module_param(dev_base, uint, 0444);
+MODULE_PARM_DESC(dev_base, "First /dev node number (default 0)");
 
 static int __init lullaby_module_init(void)
 {
@@ -847,7 +898,7 @@ static void __exit lullaby_module_exit(void)
     cdev_del(&lullaby_cdev);
     if (lullaby_class) {
         class_destroy(lullaby_class);
-        lullaby_class = NULL
+        lullaby_class = NULL;
     }
     unregister_chrdev_region(lullaby_devno, LULLABY_NDEV);
     lullaby_exit();
