@@ -32,8 +32,16 @@ sudo rmmod lullaby
 ## Userspace API — `lullaby.h`
 
 `lullaby.h` is a header-only client; there is no library to link. It maps the
-driver ABI directly: the file position is an absolute physical address, and
-the helpers use `pread()` / `pwrite()` with an explicit address.
+driver ABI directly with multiple access modes:
+
+| Mode | Interface | Use case |
+|------|-----------|----------|
+| **Physical (legacy)** | `pread`/`pwrite` at file offset = physical address | Simple RAM dump, no target PID |
+| **GUP virtual** | `ioctl(LULLABY_IOC_READ_PHYS, flags=1)` | Read target process virtual address via `get_user_pages_remote` |
+| **Scatter-gather** | `ioctl(LULLABY_IOC_READ_SG)` | Batch many page-split reads in one kernel transition |
+| **Ring buffer** | `mmap` + `ioctl(LULLABY_IOC_RING_FLUSH)` | Zero-copy high-throughput for frame-rate reads (ESP, etc.) |
+
+### Basic physical (legacy)
 
 ```c
 #include "lullaby.h"
@@ -51,15 +59,51 @@ if (lullaby_read_u32(fd, 0x40000000, &value) == 0)
 lullaby_close(fd);
 ```
 
-API:
+### GUP virtual (attach to target PID, then read virtual addresses)
+
+```c
+int fd = lullaby_open(LULLABY_DEFAULT_DEVICE);
+lullaby_attach(fd, target_pid);          /* pins target mm_struct */
+
+uint32_t value;
+lullaby_read_virt(fd, 0x7f12345000, &value, 4);  /* target virtual addr */
+
+lullaby_detach(fd);
+lullaby_close(fd);
+```
+
+### Scatter-gather (batch many page-split reads)
+
+```c
+struct lullaby_sg_entry entries[64];
+uint32_t count = lullaby_fill_sg_virt(entries, vaddr, len, 0);
+lullaby_read_sg(fd, entries, count, buf);  /* one ioctl for all pages */
+```
+
+### Ring buffer (mmap + flush for zero-copy)
+
+```c
+lullaby_ring_setup(fd, 1024);            /* power of two */
+struct lullaby_ring_entry *ring = lullaby_ring_mmap(fd, 1024);
+uint32_t head = 0, mask = 1023;
+
+for (each player) {
+    lullaby_ring_submit_read(ring, mask, &head, vaddr, offset, len, 1);
+}
+lullaby_ring_flush(fd);                  /* driver processes all, writes results */
+/* results in userspace buffer at offset */
+lullaby_ring_munmap(ring, 1024);
+```
+
+API summary:
 
 - `lullaby_open()`, `lullaby_open_path()`, `lullaby_close()`
-- `lullaby_read_at()` / `lullaby_write_at()` — explicit address, thread-safe
-  on a shared fd
-- `lullaby_seek()` / `lullaby_read()` / `lullaby_write()` — stateful stream
-  API; the file position advances, so it is not thread-safe
-- `lullaby_read_exact()` / `lullaby_write_exact()` — all-or-nothing
-- `lullaby_read_u8/u16/u32/u64()`, `lullaby_write_u8/u16/u32/u64()`
+- `lullaby_attach(fd, pid)`, `lullaby_detach(fd)` — pin target `mm_struct`
+- **Physical**: `lullaby_read_phys()`, `lullaby_write_phys()`, typed `*_u8/u16/u32/u64()`
+- **GUP virtual**: `lullaby_read_virt()`, `lullaby_write_virt()`, typed `*_u8/u16/u32/u64()`
+- **Scatter-gather**: `lullaby_read_sg()`, `lullaby_write_sg()`, `lullaby_fill_sg_virt()`
+- **Ring buffer**: `lullaby_ring_setup()`, `lullaby_ring_flush()`, `lullaby_ring_mmap()`, `lullaby_ring_submit_read()`, `lullaby_ring_munmap()`
+- `lullaby_strerror(err)` — human-readable error strings
 
 Examples:
 
@@ -67,7 +111,18 @@ Examples:
 cc -std=gnu11 -Wall -Wextra -I. examples/lullaby_read.c -o lullaby_read
 cc -std=gnu11 -Wall -Wextra -I. examples/lullaby_hold.c -o lullaby_hold
 
-sudo ./lullaby_read 0x40000000 64   # dump 64 bytes at physical 0x40000000
+# Physical (legacy)
+sudo ./lullaby_read 0x40000000 64
+
+# GUP virtual (attach to PID, read virtual address)
+sudo ./lullaby_read --virt <pid> 0x7f12345000 256
+
+# Scatter-gather
+sudo ./lullaby_read --sg <pid> 0x7f12345000 4096
+
+# Ring buffer
+sudo ./lullaby_read --ring <pid> 0x7f12345000 8192
+
 sudo ./lullaby_hold                # keep the module loaded until Ctrl-C
 ```
 

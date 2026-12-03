@@ -1,23 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/*
- * lullaby_hold - keep lullaby.ko loaded by holding /dev/device0000 open.
- *
- *   usage: lullaby_hold
- *
- * open() takes a reference on the module, so "rmmod lullaby" fails while this
- * process runs. On SIGINT/SIGTERM the fd is closed and the module can be
- * unloaded. This is a keepalive, not an unload: the module must stay resident
- * for the node to keep working.
- */
+/* lullaby_hold - keep Lullaby module loaded until interrupted */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <signal.h>
+#include <unistd.h>
 #include "lullaby.h"
 
-#include <signal.h>
-#include <stdio.h>
-#include <string.h>
+static volatile sig_atomic_t stop = 0;
 
-static volatile sig_atomic_t stop;
-
-static void handle_signal(int sig)
+static void sighandler(int sig)
 {
     (void)sig;
     stop = 1;
@@ -25,30 +17,24 @@ static void handle_signal(int sig)
 
 int main(void)
 {
-    struct sigaction sa;
-    int fd;
-
-    fd = lullaby_open();
+    int fd = lullaby_open(LULLABY_DEFAULT_DEVICE);
     if (fd < 0) {
-        perror("lullaby_open");
+        fprintf(stderr, "lullaby_open: %s\n", strerror(errno));
         return 1;
     }
 
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_signal;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGHUP, &sa, NULL);
+    signal(SIGINT, sighandler);
+    signal(SIGTERM, sighandler);
 
-    printf("holding %s open (fd %d); rmmod lullaby is refused until exit\n",
-           LULLABY_DEVICE, fd);
-    fflush(stdout);
+    printf("Holding /dev/device0000 open. Press Ctrl-C to release.\n");
+    printf("Module refcount is now elevated; 'rmmod lullaby' will fail with 'Try again'.\n");
 
-    while (!stop)
-        pause();
+    while (!stop) {
+        sleep(1);
+    }
 
+    printf("\nReleasing...\n");
     lullaby_close(fd);
-    puts("closed; lullaby can be unloaded now");
+    printf("Module can now be unloaded with 'rmmod lullaby'.\n");
     return 0;
 }

@@ -1,249 +1,375 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/*
- * lullaby.h - userspace client API for the lullaby physical-memory driver.
- *
- * The module exposes one character device:
- *
- *     /dev/device0000        (class "deadr", mode 0600 root:root)
- *
- * The file position is an absolute physical address:
- *
- *     pread(fd, buf, len, phys)   read  len bytes at physical address phys
- *     pwrite(fd, buf, len, phys)  write len bytes at physical address phys
- *     lseek(fd, phys, SEEK_SET)   set the stream position
- *     read(fd, buf, len)          read at the current position, advance it
- *     write(fd, buf, len)         write at the current position, advance it
- *
- * Requirements and hazards
- * ------------------------
- * - root: the node is 0600 root:root. On Android, SELinux must also allow the
- *   calling domain to open the device (Magisk's u:r:magisk:s0 does; a plain
- *   adb shell at u:r:shell:s0 does not).
- * - phys must be direct-mapped RAM (a "System RAM" range). The driver calls
- *   phys_to_virt() without validating the address. MMIO, holes, or unmapped
- *   pages can fault in kernel mode and crash/oops the device. copy_to_user()
- *   and copy_from_user() only protect faults on the userspace buffer.
- * - Keep a transfer inside one known-mapped RAM range. A transfer that runs
- *   off the end of RAM can fault. Start with 1-64 bytes when probing.
- * - There is no address validation, locking, or cache maintenance. Writing
- *   RAM behind a live kernel or userspace mapping can corrupt the device.
- *
- * Lifetime
- * --------
- * open() takes a reference on the module (cdev.owner). While any fd is open,
- * "rmmod lullaby" is refused. Closing the last fd allows rmmod, which removes
- * /dev/device0000. The node cannot outlive the module; do not use a stale fd
- * after a forced unload.
- *
- * Thread safety
- * -------------
- * lullaby_read_at()/lullaby_write_at() use pread()/pwrite() with an explicit
- * address, so one fd may be shared by several threads. lullaby_read() and
- * lullaby_write() use the shared file position and are not thread-safe.
- *
- * A 64-bit off_t is required. The target is arm64 Android; for a 32-bit build
- * define _FILE_OFFSET_BITS=64 before including this header.
- */
+/* lullaby.h - userspace API for Lullaby kernel module */
+
 #ifndef LULLABY_H
 #define LULLABY_H
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stddef.h>
-#include <sys/types.h>
+#include <fcntl.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <errno.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* First node created by "insmod lullaby.ko" (dev_base=0). */
-#define LULLABY_DEVICE "/dev/device0000"
+#define LULLABY_MAGIC 0xA5
+#define LULLABY_IOC_ATTACH      _IOW(LULLABY_MAGIC, 0x01, struct lullaby_attach_req)
+#define LULLABY_IOC_DETACH      _IO (LULLABY_MAGIC, 0x02)
+#define LULLABY_IOC_READ_PHYS   _IOWR(LULLABY_MAGIC, 0x03, struct lullaby_rw_req)
+#define LULLABY_IOC_WRITE_PHYS  _IOWR(LULLABY_MAGIC, 0x04, struct lullaby_rw_req)
+#define LULLABY_IOC_READ_SG     _IOWR(LULLABY_MAGIC, 0x05, struct lullaby_sg_req)
+#define LULLABY_IOC_WRITE_SG    _IOWR(LULLABY_MAGIC, 0x06, struct lullaby_sg_req)
+#define LULLABY_IOC_RING_SETUP  _IOW(LULLABY_MAGIC, 0x07, struct lullaby_ring_req)
+#define LULLABY_IOC_RING_FLUSH  _IO (LULLABY_MAGIC, 0x08)
 
-/* sysfs class name used by the module: /sys/class/deadr/device0000 */
-#define LULLABY_CLASS "deadr"
+/* legacy physical read/write (file offset = physical address) */
+#define LULLABY_IOC_LEGACY_READ  _IOWR(LULLABY_MAGIC, 0x10, struct lullaby_legacy_rw)
+#define LULLABY_IOC_LEGACY_WRITE _IOWR(LULLABY_MAGIC, 0x11, struct lullaby_legacy_rw)
 
-#if !defined(__LP64__) && !defined(_FILE_OFFSET_BITS)
-#error "lullaby.h needs a 64-bit off_t; compile with -D_FILE_OFFSET_BITS=64"
-#endif
+struct lullaby_attach_req {
+    uint32_t pid;
+    uint32_t flags;
+    uint32_t reserved[6];
+};
 
-/* Open /dev/device0000. Returns a fd or -1 with errno set. */
-static inline int lullaby_open(void)
+struct lullaby_rw_req {
+    uint64_t addr;    /* physical address (legacy) or virtual address (GUP) */
+    uint64_t buf;     /* userspace buffer pointer */
+    uint32_t len;     /* bytes to transfer */
+    uint32_t flags;   /* 0 = physical, 1 = virtual (get_user_pages) */
+    uint32_t reserved[4];
+};
+
+struct lullaby_legacy_rw {
+    uint64_t offset;  /* physical address */
+    uint64_t buf;     /* userspace buffer */
+    uint32_t len;
+    uint32_t reserved[5];
+};
+
+struct lullaby_sg_entry {
+    uint64_t addr;    /* virtual address in target process (GUP) or physical */
+    uint32_t offset;  /* offset into output/input buffer */
+    uint32_t len;
+    uint32_t flags;   /* 0 = physical, 1 = virtual (GUP) */
+    uint32_t reserved;
+};
+
+struct lullaby_sg_req {
+    uint64_t buf;                 /* userspace buffer (output for read, input for write) */
+    uint32_t entry_count;         /* number of entries in entries array */
+    uint32_t flags;
+    uint64_t entries;             /* userspace pointer to lullaby_sg_entry[] */
+    uint32_t reserved[4];
+};
+
+struct lullaby_ring_req {
+    uint32_t ring_size;           /* power of two, max 1<<20 (1M entries) */
+    uint32_t entry_size;          /* bytes per ring entry */
+    uint32_t flags;
+    uint32_t reserved[5];
+};
+
+/* ring buffer entry (shared memory layout) */
+struct lullaby_ring_entry {
+    uint64_t addr;      /* virtual address in target (GUP) or physical */
+    uint32_t offset;    /* offset in user buffer */
+    uint32_t len;
+    uint32_t flags;
+    uint32_t status;    /* 0 = pending, 1 = done, negative = error */
+    uint32_t reserved;
+};
+
+#define LULLABY_FLAG_VIRTUAL  1  /* use get_user_pages for virtual address */
+#define LULLABY_FLAG_PHYSICAL 0  /* use physical address (default) */
+
+#define LULLABY_DEFAULT_DEVICE "/dev/device0000"
+#define LULLABY_STAGING_SIZE (4 * 1024 * 1024)  /* 4 MiB per fd */
+
+/* ------------------------------------------------------------------ */
+/* Low-level API                                                      */
+/* ------------------------------------------------------------------ */
+
+static inline int lullaby_open(const char *path)
 {
-    return open(LULLABY_DEVICE, O_RDWR | O_CLOEXEC);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    return fd;
 }
 
-/* Open an arbitrary lullaby node, e.g. /dev/device0001 with dev_base=1. */
 static inline int lullaby_open_path(const char *path)
 {
-    if (!path) {
-        errno = EINVAL;
-        return -1;
-    }
-    return open(path, O_RDWR | O_CLOEXEC);
+    return lullaby_open(path);
 }
 
 static inline void lullaby_close(int fd)
 {
     if (fd >= 0)
-        (void)close(fd);
+        close(fd);
 }
 
-/*
- * Read len bytes at absolute physical address phys. Returns the number of
- * bytes read (len on success) or -1. This does not change the shared file
- * position and is safe to call concurrently on one fd.
- */
-static inline ssize_t
-lullaby_read_at(int fd, uint64_t phys, void *buf, size_t len)
+/* attach to target PID (pins mm_struct for GUP) */
+static inline int lullaby_attach(int fd, uint32_t pid)
 {
-    if (fd < 0 || (!buf && len != 0)) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (phys > (uint64_t)INT64_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    return pread(fd, buf, len, (off_t)phys);
+    struct lullaby_attach_req req = { .pid = pid, .flags = 0 };
+    return ioctl(fd, LULLABY_IOC_ATTACH, &req);
 }
 
-/* Write len bytes at absolute physical address phys. Same rules as above. */
-static inline ssize_t
-lullaby_write_at(int fd, uint64_t phys, const void *buf, size_t len)
+static inline int lullaby_detach(int fd)
 {
-    if (fd < 0 || (!buf && len != 0)) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (phys > (uint64_t)INT64_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    return pwrite(fd, buf, len, (off_t)phys);
+    return ioctl(fd, LULLABY_IOC_DETACH, NULL);
 }
 
-/* Stateful stream API: set the address, then read/write and advance. */
-static inline int lullaby_seek(int fd, uint64_t phys)
+/* single virtual/physical read/write via GUP or physical */
+static inline int lullaby_read_virt(int fd, uint64_t vaddr, void *buf, size_t len)
 {
-    if (fd < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (phys > (uint64_t)INT64_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    return lseek(fd, (off_t)phys, SEEK_SET) < 0 ? -1 : 0;
+    struct lullaby_rw_req req = {
+        .addr = vaddr,
+        .buf = (uint64_t)(uintptr_t)buf,
+        .len = (uint32_t)len,
+        .flags = LULLABY_FLAG_VIRTUAL,
+    };
+    int ret = ioctl(fd, LULLABY_IOC_READ_PHYS, &req);
+    return ret < 0 ? ret : 0;
 }
 
-static inline ssize_t lullaby_read(int fd, void *buf, size_t len)
+static inline int lullaby_write_virt(int fd, uint64_t vaddr, const void *buf, size_t len)
 {
-    if (fd < 0 || (!buf && len != 0)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return read(fd, buf, len);
+    struct lullaby_rw_req req = {
+        .addr = vaddr,
+        .buf = (uint64_t)(uintptr_t)buf,
+        .len = (uint32_t)len,
+        .flags = LULLABY_FLAG_VIRTUAL,
+    };
+    int ret = ioctl(fd, LULLABY_IOC_WRITE_PHYS, &req);
+    return ret < 0 ? ret : 0;
 }
 
-static inline ssize_t lullaby_write(int fd, const void *buf, size_t len)
+static inline int lullaby_read_phys(int fd, uint64_t paddr, void *buf, size_t len)
 {
-    if (fd < 0 || (!buf && len != 0)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return write(fd, buf, len);
+    struct lullaby_rw_req req = {
+        .addr = paddr,
+        .buf = (uint64_t)(uintptr_t)buf,
+        .len = (uint32_t)len,
+        .flags = LULLABY_FLAG_PHYSICAL,
+    };
+    int ret = ioctl(fd, LULLABY_IOC_READ_PHYS, &req);
+    return ret < 0 ? ret : 0;
 }
 
-/* All-or-nothing variants: return 0 on success, -1 with errno on failure. */
-static inline int
-lullaby_read_exact(int fd, uint64_t phys, void *buf, size_t len)
+static inline int lullaby_write_phys(int fd, uint64_t paddr, const void *buf, size_t len)
 {
-    ssize_t n = lullaby_read_at(fd, phys, buf, len);
+    struct lullaby_rw_req req = {
+        .addr = paddr,
+        .buf = (uint64_t)(uintptr_t)buf,
+        .len = (uint32_t)len,
+        .flags = LULLABY_FLAG_PHYSICAL,
+    };
+    int ret = ioctl(fd, LULLABY_IOC_WRITE_PHYS, &req);
+    return ret < 0 ? ret : 0;
+}
 
-    if (n < 0)
-        return -1;
-    if ((size_t)n != len) {
-        errno = EIO;
-        return -1;
+/* legacy physical read/write (file offset interface) */
+static inline int lullaby_legacy_read(int fd, uint64_t paddr, void *buf, size_t len)
+{
+    struct lullaby_legacy_rw req = { .offset = paddr, .buf = (uint64_t)(uintptr_t)buf, .len = (uint32_t)len };
+    int ret = ioctl(fd, LULLABY_IOC_LEGACY_READ, &req);
+    return ret < 0 ? ret : 0;
+}
+
+static inline int lullaby_legacy_write(int fd, uint64_t paddr, const void *buf, size_t len)
+{
+    struct lullaby_legacy_rw req = { .offset = paddr, .buf = (uint64_t)(uintptr_t)buf, .len = (uint32_t)len };
+    int ret = ioctl(fd, LULLABY_IOC_LEGACY_WRITE, &req);
+    return ret < 0 ? ret : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scatter-gather API (batched reads/writes)                          */
+/* ------------------------------------------------------------------ */
+
+static inline int lullaby_read_sg(int fd, struct lullaby_sg_entry *entries,
+                                  uint32_t count, void *buf)
+{
+    struct lullaby_sg_req req = {
+        .buf = (uint64_t)(uintptr_t)buf,
+        .entry_count = count,
+        .flags = 0,
+        .entries = (uint64_t)(uintptr_t)entries,
+    };
+    int ret = ioctl(fd, LULLABY_IOC_READ_SG, &req);
+    return ret < 0 ? ret : 0;
+}
+
+static inline int lullaby_write_sg(int fd, struct lullaby_sg_entry *entries,
+                                   uint32_t count, const void *buf)
+{
+    struct lullaby_sg_req req = {
+        .buf = (uint64_t)(uintptr_t)buf,
+        .entry_count = count,
+        .flags = 0,
+        .entries = (uint64_t)(uintptr_t)entries,
+    };
+    int ret = ioctl(fd, LULLABY_IOC_WRITE_SG, &req);
+    return ret < 0 ? ret : 0;
+}
+
+/* helper: fill SG entries from a contiguous virtual address range */
+static inline uint32_t lullaby_fill_sg_virt(struct lullaby_sg_entry *entries,
+                                            uint64_t vaddr, size_t len,
+                                            uint32_t base_offset)
+{
+    uint32_t count = 0;
+    while (len > 0) {
+        uint64_t page_addr = vaddr & ~0xFFFull;
+        uint32_t offset = vaddr & 0xFFFu;
+        size_t chunk = len < (4096 - offset) ? len : (4096 - offset);
+
+        entries[count].addr = vaddr;
+        entries[count].offset = base_offset;
+        entries[count].len = (uint32_t)chunk;
+        entries[count].flags = LULLABY_FLAG_VIRTUAL;
+
+        vaddr += chunk;
+        base_offset += chunk;
+        len -= chunk;
+        count++;
     }
+    return count;
+}
+
+/* ------------------------------------------------------------------ */
+/* Ring buffer API (mmap + flush)                                     */
+/* ------------------------------------------------------------------ */
+
+static inline int lullaby_ring_setup(int fd, uint32_t ring_size)
+{
+    struct lullaby_ring_req req = {
+        .ring_size = ring_size,
+        .entry_size = sizeof(struct lullaby_ring_entry),
+        .flags = 0,
+    };
+    return ioctl(fd, LULLABY_IOC_RING_SETUP, &req);
+}
+
+static inline int lullaby_ring_flush(int fd)
+{
+    return ioctl(fd, LULLABY_IOC_RING_FLUSH, NULL);
+}
+
+static inline struct lullaby_ring_entry *lullaby_ring_mmap(int fd, uint32_t ring_size)
+{
+    size_t map_size = ring_size * sizeof(struct lullaby_ring_entry);
+    void *ptr = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    return (ptr == MAP_FAILED) ? NULL : (struct lullaby_ring_entry *)ptr;
+}
+
+static inline void lullaby_ring_munmap(struct lullaby_ring_entry *ring, uint32_t ring_size)
+{
+    if (ring)
+        munmap(ring, ring_size * sizeof(struct lullaby_ring_entry));
+}
+
+/* submit read request to ring (caller must ensure space) */
+static inline int lullaby_ring_submit_read(struct lullaby_ring_entry *ring,
+                                           uint32_t ring_mask,
+                                           uint32_t *head,
+                                           uint64_t vaddr, uint32_t offset, uint32_t len,
+                                           uint32_t flags)
+{
+    uint32_t next = (*head + 1) & ring_mask;
+    if (next == (ring[*head & ring_mask].status == 0 ? *head : (*head & ring_mask)))
+        return -EAGAIN;  /* full */
+
+    struct lullaby_ring_entry *e = &ring[*head & ring_mask];
+    e->addr = vaddr;
+    e->offset = offset;
+    e->len = len;
+    e->flags = flags;
+    e->status = 0;  /* pending */
+
+    *head = next;
     return 0;
 }
 
-static inline int
-lullaby_write_exact(int fd, uint64_t phys, const void *buf, size_t len)
-{
-    ssize_t n = lullaby_write_at(fd, phys, buf, len);
+/* ------------------------------------------------------------------ */
+/* Convenience typed read/write (all-or-nothing)                      */
+/* ------------------------------------------------------------------ */
 
-    if (n < 0)
-        return -1;
-    if ((size_t)n != len) {
-        errno = EIO;
-        return -1;
+static inline int lullaby_read_u8(int fd, uint64_t addr, uint8_t *out)
+{ return lullaby_read_virt(fd, addr, out, 1); }
+
+static inline int lullaby_read_u16(int fd, uint64_t addr, uint16_t *out)
+{ return lullaby_read_virt(fd, addr, out, 2); }
+
+static inline int lullaby_read_u32(int fd, uint64_t addr, uint32_t *out)
+{ return lullaby_read_virt(fd, addr, out, 4); }
+
+static inline int lullaby_read_u64(int fd, uint64_t addr, uint64_t *out)
+{ return lullaby_read_virt(fd, addr, out, 8); }
+
+static inline int lullaby_write_u8(int fd, uint64_t addr, uint8_t val)
+{ return lullaby_write_virt(fd, addr, &val, 1); }
+
+static inline int lullaby_write_u16(int fd, uint64_t addr, uint16_t val)
+{ return lullaby_write_virt(fd, addr, &val, 2); }
+
+static inline int lullaby_write_u32(int fd, uint64_t addr, uint32_t val)
+{ return lullaby_write_virt(fd, addr, &val, 4); }
+
+static inline int lullaby_write_u64(int fd, uint64_t addr, uint64_t val)
+{ return lullaby_write_virt(fd, addr, &val, 8); }
+
+/* physical variants */
+static inline int lullaby_read_phys_u8(int fd, uint64_t addr, uint8_t *out)
+{ return lullaby_read_phys(fd, addr, out, 1); }
+
+static inline int lullaby_read_phys_u16(int fd, uint64_t addr, uint16_t *out)
+{ return lullaby_read_phys(fd, addr, out, 2); }
+
+static inline int lullaby_read_phys_u32(int fd, uint64_t addr, uint32_t *out)
+{ return lullaby_read_phys(fd, addr, out, 4); }
+
+static inline int lullaby_read_phys_u64(int fd, uint64_t addr, uint64_t *out)
+{ return lullaby_read_phys(fd, addr, out, 8); }
+
+static inline int lullaby_write_phys_u8(int fd, uint64_t addr, uint8_t val)
+{ return lullaby_write_phys(fd, addr, &val, 1); }
+
+static inline int lullaby_write_phys_u16(int fd, uint64_t addr, uint16_t val)
+{ return lullaby_write_phys(fd, addr, &val, 2); }
+
+static inline int lullaby_write_phys_u32(int fd, uint64_t addr, uint32_t val)
+{ return lullaby_write_phys(fd, addr, &val, 4); }
+
+static inline int lullaby_write_phys_u64(int fd, uint64_t addr, uint64_t val)
+{ return lullaby_write_phys(fd, addr, &val, 8); }
+
+/* ------------------------------------------------------------------ */
+/* Error helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static inline const char *lullaby_strerror(int err)
+{
+    switch (-err) {
+        case ENOTCONN: return "not attached to target process (call lullaby_attach)";
+        case EAGAIN:   return "ring buffer full";
+        case ENOTTY:   return "ioctl not supported (kernel module too old)";
+        case EFAULT:   return "bad userspace pointer";
+        case EINVAL:   return "invalid argument";
+        case ENOMEM:   return "out of memory";
+        case ESRCH:    return "target PID not found";
+        case EPERM:    return "permission denied (need root)";
+        case ENODEV:   return "device not found";
+        default:       return strerror(-err);
     }
-    return 0;
-}
-
-/* Typed helpers: the value is read/written in host byte order. */
-static inline int lullaby_read_u8(int fd, uint64_t phys, uint8_t *out)
-{
-    if (!out) {
-        errno = EINVAL;
-        return -1;
-    }
-    return lullaby_read_exact(fd, phys, out, sizeof(*out));
-}
-
-static inline int lullaby_read_u16(int fd, uint64_t phys, uint16_t *out)
-{
-    if (!out) {
-        errno = EINVAL;
-        return -1;
-    }
-    return lullaby_read_exact(fd, phys, out, sizeof(*out));
-}
-
-static inline int lullaby_read_u32(int fd, uint64_t phys, uint32_t *out)
-{
-    if (!out) {
-        errno = EINVAL;
-        return -1;
-    }
-    return lullaby_read_exact(fd, phys, out, sizeof(*out));
-}
-
-static inline int lullaby_read_u64(int fd, uint64_t phys, uint64_t *out)
-{
-    if (!out) {
-        errno = EINVAL;
-        return -1;
-    }
-    return lullaby_read_exact(fd, phys, out, sizeof(*out));
-}
-
-static inline int lullaby_write_u8(int fd, uint64_t phys, uint8_t value)
-{
-    return lullaby_write_exact(fd, phys, &value, sizeof(value));
-}
-
-static inline int lullaby_write_u16(int fd, uint64_t phys, uint16_t value)
-{
-    return lullaby_write_exact(fd, phys, &value, sizeof(value));
-}
-
-static inline int lullaby_write_u32(int fd, uint64_t phys, uint32_t value)
-{
-    return lullaby_write_exact(fd, phys, &value, sizeof(value));
-}
-
-static inline int lullaby_write_u64(int fd, uint64_t phys, uint64_t value)
-{
-    return lullaby_write_exact(fd, phys, &value, sizeof(value));
 }
 
 #ifdef __cplusplus
-} /* extern "C" */
+}
 #endif
 
 #endif /* LULLABY_H */
