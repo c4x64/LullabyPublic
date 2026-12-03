@@ -121,7 +121,7 @@ struct lullaby_ring_req {
 /* Compatibility helpers                                              */
 /* ------------------------------------------------------------------ */
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long start,
                                          unsigned long nr_pages, unsigned int gup_flags,
                                          struct page **pages, struct vm_area_struct **vmas)
@@ -133,7 +133,7 @@ static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long sta
                                          unsigned long nr_pages, unsigned int gup_flags,
                                          struct page **pages, struct vm_area_struct **vmas)
 {
-    /* Not used on pre-4.14; stub to avoid undefined reference */
+    /* Not used on pre-5.10; stub to avoid undefined reference */
     (void)mm; (void)start; (void)nr_pages; (void)gup_flags;
     (void)pages; (void)vmas;
     return -ENOSYS;
@@ -201,7 +201,7 @@ struct lullaby_state {
 /* Advanced features (4.14+ only)                                     */
 /* ------------------------------------------------------------------ */
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 
 #define LULLABY_MAX_SG_ENTRIES 256
 #define LULLABY_MAX_RING_ENTRIES (1 << 20)
@@ -749,7 +749,7 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         break;
     }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
     case LULLABY_IOC_READ_SG:
         ret = lullaby_sg_read(st, uarg);
         break;
@@ -807,7 +807,7 @@ static int lullaby_release(struct inode *inode, struct file *filp)
             vfree(st->staging_buf);
             st->staging_buf = NULL;
         }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
         struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
         if (adv->ring.entries) {
             vfree(adv->ring.entries);
@@ -829,7 +829,7 @@ static int lullaby_open(struct inode *inode, struct file *filp)
 {
     struct lullaby_state *st;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
     st = kzalloc(sizeof(struct lullaby_adv_state), GFP_KERNEL);
 #else
     st = kzalloc(sizeof(*st), GFP_KERNEL);
@@ -843,7 +843,7 @@ static int lullaby_open(struct inode *inode, struct file *filp)
         return -ENOMEM;
     }
     st->staging_size = LULLABY_STAGING_SIZE;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
     struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
     mutex_init(&adv->ring_mutex);
 #endif
@@ -860,7 +860,7 @@ static const struct file_operations lullaby_fops_full = {
     .llseek = default_llseek,
     .unlocked_ioctl = lullaby_ioctl,
     .mmap = lullaby_mmap,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
     .poll = lullaby_poll_adv,
 #endif
     .open = lullaby_open,
@@ -925,7 +925,7 @@ static int __init lullaby_module_init(void)
     }
 
     pr_info(LULLABY_NAME ": -> /dev/" LULLABY_DEVICE_FMT, dev_base);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
     pr_cont(" (GUP, SG, ring)");
 #endif
     pr_cont("\n");
