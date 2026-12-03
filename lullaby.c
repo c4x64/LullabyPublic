@@ -121,20 +121,22 @@ struct lullaby_ring_req {
 /* Compatibility helpers                                              */
 /* ------------------------------------------------------------------ */
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
 static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long start,
                                          unsigned long nr_pages, unsigned int gup_flags,
                                          struct page **pages, struct vm_area_struct **vmas)
 {
-    return get_user_pages((struct task_struct *)mm, mm, start, nr_pages,
-                          gup_flags, pages, vmas, NULL);
+    return get_user_pages_remote(mm, start, nr_pages, gup_flags, pages, vmas, NULL);
 }
 #else
 static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long start,
                                          unsigned long nr_pages, unsigned int gup_flags,
                                          struct page **pages, struct vm_area_struct **vmas)
 {
-    return get_user_pages_remote(mm, start, nr_pages, gup_flags, pages, vmas, NULL);
+    /* Not used on pre-4.14; stub to avoid undefined reference */
+    (void)mm; (void)start; (void)nr_pages; (void)gup_flags;
+    (void)pages; (void)vmas;
+    return -ENOSYS;
 }
 #endif
 
