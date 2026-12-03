@@ -118,11 +118,89 @@ Closest options, depending on what “without trace” means:
 Hiding the module from `lsmod` / sysfs is rootkit behavior, is not implemented
 here, and is unreliable on this Samsung kernel (KNOX/RKP).
 
+## Full kernel matrix package (3.18–6.12)
+
+`.github/workflows/lullaby-full-matrix.yml` builds the standalone module for
+the full Android kernel map and packages every `.ko` with `Launch.sh`:
+
+- 140 generic non-GKI builds: 3.18, 4.4, 4.9, 4.14, 4.19, 5.4, 5.10, 5.15,
+  6.1, 6.6, 6.12 (all listed stable releases)
+- 6 Android GKI builds: `android11-5.4-lts`, `android12-5.10-lts`,
+  `android13-5.15-lts`, `android14-6.1-lts`, `android15-6.6-lts`,
+  `android16-6.12-lts`
+- 1 exact Samsung F22 build: `4.14.186-27270957` (SM-E225F, Exynos 850)
+
+That is 147 jobs. Each job runs `modules_prepare` only; no full kernel image
+is built. The version map lives in `scripts/gen-kernel-matrix.py`, the build
+recipe in `scripts/build-kernel-module.sh`, and the packager in
+`scripts/make-package.py`.
+
+Run it from **Actions → Lullaby Full Kernel Matrix → Run workflow**. Inputs:
+
+- `series`: `all`, or a comma-separated subset such as `4.14,5.10`
+- `sample`: build only the latest release of each selected series (18 jobs)
+
+The package job downloads every module artifact and uploads
+`lullaby-kernel-modules.zip`:
+
+```text
+Launch.sh
+manifest.txt          release|file|kind|vermagic
+README.txt
+ko/lullaby-4.14.186.ko
+ko/lullaby-4.14.186-27270957.ko
+ko/lullaby-5.10-gki.ko
+...
+```
+
+On an arm64 Android device with root:
+
+```sh
+unzip lullaby-kernel-modules.zip -d /data/local/tmp/lullaby
+cd /data/local/tmp/lullaby
+su -c 'sh Launch.sh'
+```
+
+`Launch.sh` tries, in order:
+
+1. the exact `uname -r` release (this picks the F22 build on an SM-E225F)
+2. the exact base version, e.g. `4.14.186`
+3. the nearest patch release in the same series
+4. the Android GKI build for the same series
+
+It prints `SUCCESS` after a successful `insmod`, or the collected `insmod`
+errors and `custom build required for <uname -r>` if nothing loads.
+
+### Why a custom build is still often required
+
+The kernel compares the module vermagic before running module code. It must
+match the running kernel exactly, including the vendor localversion (for
+example `-27270957`), `preempt`, `mod_unload`, `modversions`, and the
+architecture. Generic upstream builds therefore do not match most vendor
+kernels, and GKI devices usually have a device-specific build suffix and may
+enforce module signing. The F22 build is exact because it uses the captured
+device config, the Samsung 4.14 tree, `LOCALVERSION=-27270957`, and the
+kernel's clang-11 toolchain.
+
+The generic builds enable `CONFIG_MODVERSIONS` to match typical Android
+kernels. Because no kernel `Module.symvers` is available, the module's
+`__versions` section is empty. Linux 4.14+ accepts that (`check_version()`
+warns and returns 1); older kernels may be stricter.
+
+For a guaranteed match, build against the exact device kernel source,
+`/proc/config.gz`, localversion, and compiler. The full-matrix workflow is
+the reference recipe.
+
 ## CI
 
 GitHub Actions (`.github/workflows/lullaby-build.yml`, "Lullaby Standalone
 Build") builds `lullaby.ko`, verifies symbols, compiles the userspace
 examples, uploads the artifact, and smoke tests standalone
 `insmod` → `/dev/device0000` → `rmmod` on a Linux runner.
+
+`.github/workflows/lullaby-full-matrix.yml` builds and packages the full
+3.18–6.12 matrix described above. The older
+`lullaby-gki-ondemand.yml` and `lullaby-f22-ondemand.yml` remain available
+for single-target builds.
 
 GPL-2.0.
