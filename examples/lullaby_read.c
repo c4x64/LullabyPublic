@@ -116,6 +116,11 @@ int main(int argc, char **argv)
         case 2: {  /* scatter-gather */
             struct lullaby_sg_entry *entries = malloc(LULLABY_MAX_SG_ENTRIES * sizeof(*entries));
             if (!entries) { ret = -ENOMEM; break; }
+            if (len > (size_t)LULLABY_MAX_SG_ENTRIES * LULLABY_PAGE_SIZE) {
+                free(entries);
+                ret = -EINVAL;
+                break;
+            }
             uint32_t count = lullaby_fill_sg_virt(entries, addr, len, 0);
             ret = lullaby_read_sg(fd, entries, count, buf);
             free(entries);
@@ -127,32 +132,37 @@ int main(int argc, char **argv)
             if (ret < 0) break;
             struct lullaby_ring_entry *ring = lullaby_ring_mmap(fd, ring_size);
             if (!ring) { ret = -errno; break; }
-            uint32_t head = 0, mask = ring_size - 1;
+            uint32_t head = 0, tail = 0;
             struct lullaby_sg_entry *entries = malloc(LULLABY_MAX_SG_ENTRIES * sizeof(*entries));
-            if (!entries) { ret = -ENOMEM; break; }
-            uint32_t count = lullaby_fill_sg_virt(entries, addr, len, 0);
-            for (uint32_t i = 0; i < count; i++) {
-                entries[i].offset = i * 4096;  /* staged in 4K chunks */
-                if (entries[i].offset + entries[i].len > len) {
-                    entries[i].len = len - entries[i].offset;
-                }
+            if (!entries) { lullaby_ring_munmap(ring, ring_size); ret = -ENOMEM; break; }
+            if (len > (size_t)LULLABY_MAX_SG_ENTRIES * LULLABY_PAGE_SIZE) {
+                free(entries);
+                lullaby_ring_munmap(ring, ring_size);
+                ret = -EINVAL;
+                break;
             }
-            /* submit all */
-            for (uint32_t i = 0; i < count; i++) {
-                ret = lullaby_ring_submit_read(ring, mask, &head,
-                                               entries[i].addr, entries[i].offset,
-                                               entries[i].len, entries[i].flags);
+            uint32_t count = lullaby_fill_sg_virt(entries, addr, len, 0);
+            uint32_t submitted = 0;
+            while (submitted < count) {
+                uint32_t batch = count - submitted;
+                if (batch > ring_size - 1)
+                    batch = ring_size - 1;
+                for (uint32_t i = 0; i < batch; i++) {
+                    ret = lullaby_ring_submit_read(ring, ring_size, &head, tail,
+                                                   entries[submitted + i].addr,
+                                                   entries[submitted + i].offset,
+                                                   entries[submitted + i].len,
+                                                   entries[submitted + i].flags);
+                    if (ret < 0) break;
+                }
                 if (ret < 0) break;
+                int done = lullaby_ring_flush(fd, batch, buf);
+                if (done < 0) { ret = done; break; }
+                if (done != (int)batch) { ret = -EIO; break; }
+                tail += done;
+                submitted += batch;
             }
             free(entries);
-            if (ret >= 0) {
-                ret = lullaby_ring_flush(fd);
-                if (ret >= 0) {
-                    /* copy from staging - need to know the layout */
-                    /* For simplicity, just read the first chunk */
-                    ret = lullaby_read_virt(fd, addr, buf, len);
-                }
-            }
             lullaby_ring_munmap(ring, ring_size);
             break;
         }

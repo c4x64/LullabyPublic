@@ -80,18 +80,20 @@ uint32_t count = lullaby_fill_sg_virt(entries, vaddr, len, 0);
 lullaby_read_sg(fd, entries, count, buf);  /* one ioctl for all pages */
 ```
 
-### Ring buffer (mmap + flush for zero-copy)
+### Ring buffer (mmap + batched flush)
 
 ```c
 lullaby_ring_setup(fd, 1024);            /* power of two */
 struct lullaby_ring_entry *ring = lullaby_ring_mmap(fd, 1024);
-uint32_t head = 0, mask = 1023;
+uint32_t head = 0, tail = 0;             /* tail = entries already processed */
 
 for (each player) {
-    lullaby_ring_submit_read(ring, mask, &head, vaddr, offset, len, 1);
+    lullaby_ring_submit_read(ring, 1024, &head, tail, vaddr, offset, len, 1);
 }
-lullaby_ring_flush(fd);                  /* driver processes all, writes results */
-/* results in userspace buffer at offset */
+
+int done = lullaby_ring_flush(fd, head - tail, buf);  /* one ioctl */
+if (done > 0)
+    tail += done;                        /* results are in buf at each offset */
 lullaby_ring_munmap(ring, 1024);
 ```
 

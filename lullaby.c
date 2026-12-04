@@ -1,15 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* MinSDK: 3.18 (3.18+) */
 /*
- * Lullaby - standalone kernel module, physical R/W + GUP virtual reads (4.14+).
+ * Lullaby - standalone kernel module.
  *
  * Single-driver keep of the monolithic ".ko loads driver" scheme:
  *   insmod lullaby.ko [dev_base=0]
  *     -> alloc_chrdev_region + class + cdev + device node
  *     -> /dev/device0000   (LULLABY_DEVICE_FMT, first node index dev_base)
- *   read/write at file offset = absolute physical address (legacy, all kernels)
- *   ioctl: GUP virtual reads, scatter-gather, mmap ring buffer (4.14+)
- *   rmmod lullaby
+ *
+ * Access modes:
+ *   - legacy physical read/write: file offset = absolute physical address
+ *     (all kernels)
+ *   - GUP virtual read/write, scatter-gather, mmap ring buffer
+ *     (5.15+; older kernels get -ENOTTY for these ioctls)
  *
  * No other drivers: nothing besides lullaby_fops is registered.
  */
@@ -32,16 +35,12 @@
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
-#else
-#include <linux/sched.h>  /* get_task_mm, mmput, find_task_by_vpid */
 #endif
 #include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/mutex.h>
-#include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/poll.h>
-#include <linux/delay.h>
 
 #define LULLABY_NAME "lullaby"
 
@@ -67,7 +66,7 @@
 #define LULLABY_IOC_READ_SG     _IOWR(LULLABY_MAGIC, 0x05, struct lullaby_sg_req)
 #define LULLABY_IOC_WRITE_SG    _IOWR(LULLABY_MAGIC, 0x06, struct lullaby_sg_req)
 #define LULLABY_IOC_RING_SETUP  _IOW(LULLABY_MAGIC, 0x07, struct lullaby_ring_req)
-#define LULLABY_IOC_RING_FLUSH  _IO (LULLABY_MAGIC, 0x08)
+#define LULLABY_IOC_RING_FLUSH  _IOW(LULLABY_MAGIC, 0x08, struct lullaby_ring_flush_req)
 
 /* legacy physical read/write (file offset = physical address) */
 #define LULLABY_IOC_LEGACY_READ  _IOWR(LULLABY_MAGIC, 0x10, struct lullaby_legacy_rw)
@@ -80,7 +79,7 @@ struct lullaby_attach_req {
 };
 
 struct lullaby_rw_req {
-    __u64 addr;    /* physical address (legacy) or virtual address (GUP) */
+    __u64 addr;    /* physical address, or virtual address with flags bit 0 */
     __u64 buf;     /* userspace buffer pointer */
     __u32 len;     /* bytes to transfer */
     __u32 flags;   /* 0 = physical, 1 = virtual (get_user_pages) */
@@ -95,7 +94,7 @@ struct lullaby_legacy_rw {
 };
 
 struct lullaby_sg_entry {
-    __u64 addr;    /* virtual address in target process (GUP) or physical */
+    __u64 addr;    /* virtual address in target (GUP) or physical */
     __u32 offset;  /* offset into output/input buffer */
     __u32 len;
     __u32 flags;   /* 0 = physical, 1 = virtual (GUP) */
@@ -103,7 +102,7 @@ struct lullaby_sg_entry {
 };
 
 struct lullaby_sg_req {
-    __u64 buf;                 /* userspace buffer (output for read, input for write) */
+    __u64 buf;                 /* userspace data buffer */
     __u32 entry_count;         /* number of entries in entries array */
     __u32 flags;
     __u64 entries;             /* userspace pointer to lullaby_sg_entry[] */
@@ -111,90 +110,46 @@ struct lullaby_sg_req {
 };
 
 struct lullaby_ring_req {
-    __u32 ring_size;           /* power of two, max 1<<20 (1M entries) */
-    __u32 entry_size;          /* bytes per ring entry */
+    __u32 ring_size;           /* power of two, max 1<<20 entries */
+    __u32 entry_size;          /* sizeof(struct lullaby_ring_entry) */
     __u32 flags;
     __u32 reserved[5];
 };
 
-/* ------------------------------------------------------------------ */
-/* Compatibility helpers                                              */
-/* ------------------------------------------------------------------ */
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long start,
-                                         unsigned long nr_pages, unsigned int gup_flags,
-                                         struct page **pages, struct vm_area_struct **vmas)
-{
-    return get_user_pages_remote(mm, start, nr_pages, gup_flags, pages, vmas, NULL);
-}
-#else
-static inline int lullaby_get_user_pages(struct mm_struct *mm, unsigned long start,
-                                         unsigned long nr_pages, unsigned int gup_flags,
-                                         struct page **pages, struct vm_area_struct **vmas)
-{
-    /* Not used on pre-5.10; stub to avoid undefined reference */
-    (void)mm; (void)start; (void)nr_pages; (void)gup_flags;
-    (void)pages; (void)vmas;
-    return -ENOSYS;
-}
-#endif
-
-/* Use kmap/kunmap for all versions - reliable and no type issues */
-static inline void *lullaby_kmap_page(struct page *page)
-{
-    return kmap(page);
-}
-static inline void lullaby_kunmap_page(struct page *page)
-{
-    kunmap(page);
-}
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0)
-static inline struct task_struct *lullaby_find_task_by_vpid(pid_t nr)
-{
-    return find_task_by_vpid(nr);
-}
-static inline struct pid *lullaby_find_vpid(pid_t nr)
-{
-    struct task_struct *t = find_task_by_vpid(nr);
-    return t ? get_task_pid(t, PIDTYPE_PID) : NULL;
-}
-#else
-static inline struct task_struct *lullaby_find_task_by_vpid(pid_t nr)
-{
-    struct pid *pid = find_vpid(nr);
-    return pid ? pid_task(pid, PIDTYPE_PID) : NULL;
-}
-static inline struct pid *lullaby_find_vpid(pid_t nr)
-{
-    return find_vpid(nr);
-}
-#endif
-
-/* ------------------------------------------------------------------ */
-/* Common driver state (always present)                               */
-/* ------------------------------------------------------------------ */
-
-#define LULLABY_STAGING_SIZE (4 * 1024 * 1024)  /* 4 MiB per fd */
-
-struct lullaby_state {
-    struct mm_struct *target_mm;
-    struct pid *target_pid_struct;
-    void *staging_buf;
-    size_t staging_size;
-    bool attached;
-    u32 attach_pid;
+struct lullaby_ring_flush_req {
+    __u64 buf;                 /* userspace data buffer */
+    __u32 count;               /* entries submitted since last flush */
+    __u32 flags;
+    __u32 reserved[4];
 };
 
 /* ------------------------------------------------------------------ */
-/* Advanced features (5.15+ only)                                     */
+/* internal state                                                     */
 /* ------------------------------------------------------------------ */
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+#define LULLABY_STAGING_SIZE (4 * 1024 * 1024)  /* 4 MiB per open fd */
+#define LULLABY_MAX_RW       LULLABY_STAGING_SIZE
 
-#define LULLABY_MAX_SG_ENTRIES 256
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+#define LULLABY_MAX_SG_ENTRIES   256
 #define LULLABY_MAX_RING_ENTRIES (1 << 20)
+
+struct lullaby_ring_entry {
+    __u64 addr;
+    __u32 offset;
+    __u32 len;
+    __u32 flags;
+    __u32 status;    /* 0 = pending, 1 = done, negative errno */
+};
+
+struct lullaby_ring {
+    struct lullaby_ring_entry *entries;
+    u32 tail;        /* next entry for the kernel to process */
+    u32 size;        /* power of two */
+    u32 mask;
+    bool enabled;
+    struct mutex mutex;  /* serializes setup and flush */
+};
 
 struct lullaby_sg_kernel_entry {
     u64 addr;
@@ -202,210 +157,275 @@ struct lullaby_sg_kernel_entry {
     u32 len;
     u32 flags;
 };
+#endif
 
-struct lullaby_ring_entry {
-    u64 addr;      /* virtual address in target (GUP) or physical */
-    u32 offset;    /* offset in user buffer */
-    u32 len;
-    u32 flags;
-    u32 status;    /* 0 = pending, 1 = done, negative = error */
-    u32 reserved;
-};
-
-struct lullaby_ring {
-    struct lullaby_ring_entry *entries;
-    u32 head;
-    u32 tail;
-    u32 size;
-    u32 mask;
-    spinlock_t lock;
-    wait_queue_head_t wq;
-    bool enabled;
-};
-
-/* extend state for advanced features */
-struct lullaby_adv_state {
+struct lullaby_state {
+    struct mm_struct *target_mm;  /* pinned by attach, NULL when detached */
+    void *staging_buf;
+    size_t staging_size;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
     struct lullaby_ring ring;
-    struct mutex ring_mutex;
+#endif
 };
 
-#define LULLABY_RING_FULL(r) \
-    ((((r)->head + 1) & (r)->mask) == ((r)->tail & (r)->mask))
+/* ------------------------------------------------------------------ */
+/* Compatibility helpers                                              */
+/* ------------------------------------------------------------------ */
 
-#define LULLABY_RING_EMPTY(r) \
-    (((r)->head & (r)->mask) == ((r)->tail & (r)->mask))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
 
-static inline u32 lullaby_ring_next(u32 idx, u32 mask)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+static inline long lullaby_get_user_pages(struct mm_struct *mm,
+                                          unsigned long start,
+                                          unsigned long nr_pages,
+                                          unsigned int gup_flags,
+                                          struct page **pages,
+                                          struct vm_area_struct **vmas)
 {
-    return (idx + 1) & mask;
+    (void)vmas;
+    return get_user_pages_remote(mm, start, nr_pages, gup_flags, pages, NULL);
+}
+#else
+static inline long lullaby_get_user_pages(struct mm_struct *mm,
+                                          unsigned long start,
+                                          unsigned long nr_pages,
+                                          unsigned int gup_flags,
+                                          struct page **pages,
+                                          struct vm_area_struct **vmas)
+{
+    return get_user_pages_remote(mm, start, nr_pages, gup_flags, pages,
+                                 vmas, NULL);
+}
+#endif
+
+/*
+ * FOLL_REMOTE was removed in 6.3 because get_user_pages_remote() implies
+ * remote access.  get_user_pages_remote() itself lost the vmas argument
+ * in 6.5; the wrapper above handles both signatures.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0)
+#define LULLABY_GUP_REMOTE_FLAG FOLL_REMOTE
+#else
+#define LULLABY_GUP_REMOTE_FLAG 0
+#endif
+
+#define LULLABY_GUP_READ_FLAGS  (LULLABY_GUP_REMOTE_FLAG | FOLL_FORCE)
+#define LULLABY_GUP_WRITE_FLAGS (LULLABY_GUP_READ_FLAGS | FOLL_WRITE)
+
+#else /* < 5.15 */
+
+static inline long lullaby_get_user_pages(struct mm_struct *mm,
+                                          unsigned long start,
+                                          unsigned long nr_pages,
+                                          unsigned int gup_flags,
+                                          struct page **pages,
+                                          struct vm_area_struct **vmas)
+{
+    (void)mm;
+    (void)start;
+    (void)nr_pages;
+    (void)gup_flags;
+    (void)pages;
+    (void)vmas;
+    return -ENOSYS;
+}
+
+#endif /* >= 5.15 */
+
+/* kmap/kunmap is available on every supported kernel and has no type
+ * constraints; kmap_local_page() only exists from 5.11 onwards. */
+static inline void *lullaby_kmap_page(struct page *page)
+{
+    return kmap(page);
+}
+
+static inline void lullaby_kunmap_page(struct page *page)
+{
+    kunmap(page);
 }
 
 /* ------------------------------------------------------------------ */
-/* GUP helpers (4.14+)                                                */
+/* GUP helpers (5.15+)                                                */
 /* ------------------------------------------------------------------ */
 
-static int lullaby_gup_read(struct mm_struct *mm, u64 vaddr, void *kbuf, size_t len)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+
+static int lullaby_gup_read(struct mm_struct *mm, u64 vaddr, void *kbuf,
+                            size_t len)
 {
-    struct page *pages[1];
     unsigned long addr = (unsigned long)vaddr;
-    unsigned long end = addr + len;
     size_t done = 0;
-    int ret;
 
-    if (len > LULLABY_MAX_SG_ENTRIES * PAGE_SIZE)
-        return -EINVAL;
-
-    while (addr < end) {
+    while (done < len) {
         unsigned long page_addr = addr & PAGE_MASK;
         unsigned long offset = addr & ~PAGE_MASK;
-        size_t chunk = min(len - done, PAGE_SIZE - offset);
+        size_t chunk = min(len - done, (size_t)PAGE_SIZE - offset);
+        struct page *page;
+        void *kva;
+        long ret;
 
         ret = lullaby_get_user_pages(mm, page_addr, 1,
-                                     FOLL_REMOTE | FOLL_FORCE,
-                                     pages, NULL);
+                                     LULLABY_GUP_READ_FLAGS, &page, NULL);
         if (ret <= 0)
-            return ret ?: -EFAULT;
+            return ret ? (int)ret : -EFAULT;
 
-        void *kva = lullaby_kmap_page(pages[0]);
-        memcpy((u8 *)kbuf + done, kva + offset, chunk);
-        lullaby_kunmap_page(pages[0]);
-        put_page(pages[0]);
+        kva = lullaby_kmap_page(page);
+        memcpy((u8 *)kbuf + done, (u8 *)kva + offset, chunk);
+        lullaby_kunmap_page(page);
+        put_page(page);
 
         addr += chunk;
         done += chunk;
     }
-    return done;
+
+    return (int)done;
 }
 
-static int lullaby_gup_write(struct mm_struct *mm, u64 vaddr, const void *kbuf, size_t len)
+static int lullaby_gup_write(struct mm_struct *mm, u64 vaddr,
+                             const void *kbuf, size_t len)
 {
-    struct page *pages[1];
     unsigned long addr = (unsigned long)vaddr;
-    unsigned long end = addr + len;
     size_t done = 0;
-    int ret;
 
-    if (len > LULLABY_MAX_SG_ENTRIES * PAGE_SIZE)
-        return -EINVAL;
-
-    while (addr < end) {
+    while (done < len) {
         unsigned long page_addr = addr & PAGE_MASK;
         unsigned long offset = addr & ~PAGE_MASK;
-        size_t chunk = min(len - done, PAGE_SIZE - offset);
+        size_t chunk = min(len - done, (size_t)PAGE_SIZE - offset);
+        struct page *page;
+        void *kva;
+        long ret;
 
         ret = lullaby_get_user_pages(mm, page_addr, 1,
-                                     FOLL_REMOTE | FOLL_FORCE | FOLL_WRITE,
-                                     pages, NULL);
+                                     LULLABY_GUP_WRITE_FLAGS, &page, NULL);
         if (ret <= 0)
-            return ret ?: -EFAULT;
+            return ret ? (int)ret : -EFAULT;
 
-        void *kva = lullaby_kmap_page(pages[0]);
-        memcpy(kva + offset, (const u8 *)kbuf + done, chunk);
-        lullaby_kunmap_page(pages[0]);
-        set_page_dirty_lock(pages[0]);
-        put_page(pages[0]);
+        kva = lullaby_kmap_page(page);
+        memcpy((u8 *)kva + offset, (const u8 *)kbuf + done, chunk);
+        lullaby_kunmap_page(page);
+        set_page_dirty_lock(page);
+        put_page(page);
 
         addr += chunk;
         done += chunk;
     }
-    return done;
+
+    return (int)done;
 }
 
-static int lullaby_sg_read(struct lullaby_state *st, struct lullaby_sg_req __user *ureq)
+/* ------------------------------------------------------------------ */
+/* Scatter-gather (5.15+)                                             */
+/* ------------------------------------------------------------------ */
+
+static int lullaby_sg_read(struct lullaby_state *st,
+                           struct lullaby_sg_req __user *ureq)
 {
     struct lullaby_sg_req req;
-    struct lullaby_sg_kernel_entry *kentries;
-    int i, ret = 0;
+    struct lullaby_sg_kernel_entry *entries;
+    u32 i;
+    int ret = 0;
 
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
 
-    if (req.entry_count > LULLABY_MAX_SG_ENTRIES || req.entry_count == 0)
+    if (req.entry_count == 0 || req.entry_count > LULLABY_MAX_SG_ENTRIES)
         return -EINVAL;
 
-    kentries = kmalloc_array(req.entry_count, sizeof(*kentries), GFP_KERNEL);
-    if (!kentries)
+    entries = kmalloc_array(req.entry_count, sizeof(*entries), GFP_KERNEL);
+    if (!entries)
         return -ENOMEM;
 
-    if (copy_from_user(kentries, (void __user *)req.entries,
-                       req.entry_count * sizeof(*kentries))) {
-        ret = -EFAULT;
-        goto out;
+    if (copy_from_user(entries, (void __user *)req.entries,
+                       req.entry_count * sizeof(*entries))) {
+        kfree(entries);
+        return -EFAULT;
     }
 
     for (i = 0; i < req.entry_count; i++) {
-        struct lullaby_sg_kernel_entry *e = &kentries[i];
-        void *dst = (u8 *)st->staging_buf + e->offset;
+        struct lullaby_sg_kernel_entry *e = &entries[i];
+        void *stage;
 
-        if (e->offset + e->len > st->staging_size) {
+        if (e->offset > st->staging_size ||
+            e->len > st->staging_size - e->offset) {
             ret = -EINVAL;
             break;
         }
+        if (e->len == 0)
+            continue;
 
-        if (e->flags & 1) {  /* virtual via GUP */
+        stage = (u8 *)st->staging_buf + e->offset;
+
+        if (e->flags & 1) {
             if (!st->target_mm) {
                 ret = -ENOTCONN;
                 break;
             }
-            ret = lullaby_gup_read(st->target_mm, e->addr, dst, e->len);
-        } else {  /* physical */
-            if (copy_to_user((void __user *)req.buf + e->offset,
+            ret = lullaby_gup_read(st->target_mm, e->addr, stage, e->len);
+            if (ret < 0)
+                break;
+            if (ret != (int)e->len) {
+                ret = -EIO;
+                break;
+            }
+            if (copy_to_user((u8 __user *)req.buf + e->offset, stage,
+                             e->len)) {
+                ret = -EFAULT;
+                break;
+            }
+        } else {
+            if (copy_to_user((u8 __user *)req.buf + e->offset,
                              phys_to_virt((phys_addr_t)e->addr), e->len)) {
                 ret = -EFAULT;
                 break;
             }
-            continue;
-        }
-
-        if (ret < 0)
-            break;
-        if (ret != (int)e->len) {
-            ret = -EIO;
-            break;
         }
     }
 
-    if (ret >= 0) {
-        if (copy_to_user((void __user *)req.buf, st->staging_buf, st->staging_size))
-            ret = -EFAULT;
-    }
-
-out:
-    kfree(kentries);
-    return ret;
+    kfree(entries);
+    return ret < 0 ? ret : 0;
 }
 
-static int lullaby_sg_write(struct lullaby_state *st, struct lullaby_sg_req __user *ureq)
+static int lullaby_sg_write(struct lullaby_state *st,
+                            struct lullaby_sg_req __user *ureq)
 {
     struct lullaby_sg_req req;
-    struct lullaby_sg_kernel_entry *kentries;
-    int i, ret = 0;
+    struct lullaby_sg_kernel_entry *entries;
+    u32 i;
+    int ret = 0;
 
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
 
-    if (req.entry_count > LULLABY_MAX_SG_ENTRIES || req.entry_count == 0)
+    if (req.entry_count == 0 || req.entry_count > LULLABY_MAX_SG_ENTRIES)
         return -EINVAL;
 
-    if (copy_from_user(st->staging_buf, (void __user *)req.buf, st->staging_size))
-        return -EFAULT;
-
-    kentries = kmalloc_array(req.entry_count, sizeof(*kentries), GFP_KERNEL);
-    if (!kentries)
+    entries = kmalloc_array(req.entry_count, sizeof(*entries), GFP_KERNEL);
+    if (!entries)
         return -ENOMEM;
 
-    if (copy_from_user(kentries, (void __user *)req.entries,
-                       req.entry_count * sizeof(*kentries))) {
-        ret = -EFAULT;
-        goto out;
+    if (copy_from_user(entries, (void __user *)req.entries,
+                       req.entry_count * sizeof(*entries))) {
+        kfree(entries);
+        return -EFAULT;
     }
 
     for (i = 0; i < req.entry_count; i++) {
-        struct lullaby_sg_kernel_entry *e = &kentries[i];
-        const void *src = (const u8 *)st->staging_buf + e->offset;
+        struct lullaby_sg_kernel_entry *e = &entries[i];
+        void *stage;
 
-        if (e->offset + e->len > st->staging_size) {
+        if (e->offset > st->staging_size ||
+            e->len > st->staging_size - e->offset) {
             ret = -EINVAL;
+            break;
+        }
+        if (e->len == 0)
+            continue;
+
+        stage = (u8 *)st->staging_buf + e->offset;
+
+        if (copy_from_user(stage, (u8 __user *)req.buf + e->offset,
+                           e->len)) {
+            ret = -EFAULT;
             break;
         }
 
@@ -414,133 +434,153 @@ static int lullaby_sg_write(struct lullaby_state *st, struct lullaby_sg_req __us
                 ret = -ENOTCONN;
                 break;
             }
-            ret = lullaby_gup_write(st->target_mm, e->addr, src, e->len);
+            ret = lullaby_gup_write(st->target_mm, e->addr, stage, e->len);
+            if (ret < 0)
+                break;
+            if (ret != (int)e->len) {
+                ret = -EIO;
+                break;
+            }
         } else {
-            if (copy_from_user(phys_to_virt((phys_addr_t)e->addr), src, e->len)) {
+            if (copy_from_user(phys_to_virt((phys_addr_t)e->addr), stage,
+                               e->len)) {
                 ret = -EFAULT;
                 break;
             }
-            continue;
-        }
-
-        if (ret < 0)
-            break;
-        if (ret != (int)e->len) {
-            ret = -EIO;
-            break;
         }
     }
 
-out:
-    kfree(kentries);
-    return ret;
+    kfree(entries);
+    return ret < 0 ? ret : 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* Ring buffer (mmap + flush ioctl) (4.14+)                           */
+/* Ring buffer (5.15+)                                                */
 /* ------------------------------------------------------------------ */
 
-static int lullaby_ring_setup(struct lullaby_state *st, struct lullaby_ring_req __user *ureq)
+static int lullaby_ring_setup(struct lullaby_state *st,
+                              struct lullaby_ring_req __user *ureq)
 {
     struct lullaby_ring_req req;
-    struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
+    struct lullaby_ring *r = &st->ring;
     size_t bytes;
+    int ret = 0;
 
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
 
-    mutex_lock(&adv->ring_mutex);
-
-    if (adv->ring.enabled) {
-        mutex_unlock(&adv->ring_mutex);
-        return -EBUSY;
-    }
-
-    if (req.ring_size == 0 || (req.ring_size & (req.ring_size - 1)) ||
-        req.ring_size > LULLABY_MAX_RING_ENTRIES) {
-        mutex_unlock(&adv->ring_mutex);
+    if (req.ring_size < 2 || (req.ring_size & (req.ring_size - 1)) ||
+        req.ring_size > LULLABY_MAX_RING_ENTRIES)
         return -EINVAL;
+
+    bytes = (size_t)req.ring_size * sizeof(struct lullaby_ring_entry);
+
+    mutex_lock(&r->mutex);
+    if (r->enabled) {
+        ret = -EBUSY;
+        goto out;
     }
 
-    bytes = req.ring_size * sizeof(struct lullaby_ring_entry);
-    adv->ring.entries = vmalloc(bytes);
-    if (!adv->ring.entries) {
-        mutex_unlock(&adv->ring_mutex);
-        return -ENOMEM;
+    r->entries = vzalloc(bytes);
+    if (!r->entries) {
+        ret = -ENOMEM;
+        goto out;
     }
 
-    adv->ring.size = req.ring_size;
-    adv->ring.mask = req.ring_size - 1;
-    adv->ring.head = 0;
-    adv->ring.tail = 0;
-    spin_lock_init(&adv->ring.lock);
-    init_waitqueue_head(&adv->ring.wq);
-    adv->ring.enabled = true;
+    r->size = req.ring_size;
+    r->mask = req.ring_size - 1;
+    r->tail = 0;
+    r->enabled = true;
 
-    mutex_unlock(&adv->ring_mutex);
-    return 0;
+out:
+    mutex_unlock(&r->mutex);
+    return ret;
 }
 
-static int lullaby_ring_flush(struct lullaby_state *st)
+static int lullaby_ring_flush(struct lullaby_state *st,
+                              struct lullaby_ring_flush_req __user *ureq)
 {
-    struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
-    struct lullaby_ring *r = &adv->ring;
-    unsigned long flags;
+    struct lullaby_ring_flush_req req;
+    struct lullaby_ring *r = &st->ring;
+    u32 i;
     int processed = 0;
+
+    if (copy_from_user(&req, ureq, sizeof(req)))
+        return -EFAULT;
 
     if (!r->enabled)
         return -ENOTCONN;
 
-    spin_lock_irqsave(&r->lock, flags);
+    if (req.count == 0)
+        return 0;
 
-    while (!LULLABY_RING_EMPTY(r)) {
+    if (req.count > r->size - 1)
+        return -EINVAL;
+
+    mutex_lock(&r->mutex);
+
+    for (i = 0; i < req.count; i++) {
         struct lullaby_ring_entry *e = &r->entries[r->tail & r->mask];
-        void *dst = (u8 *)st->staging_buf + e->offset;
-        int ret;
+        void *stage;
 
-        if (e->offset + e->len > st->staging_size) {
+        if (e->offset > st->staging_size ||
+            e->len > st->staging_size - e->offset) {
             e->status = -EINVAL;
-        } else if (e->flags & 1) {
-            if (!st->target_mm) {
-                e->status = -ENOTCONN;
-            } else {
-                ret = lullaby_gup_read(st->target_mm, e->addr, dst, e->len);
-                e->status = (ret == (int)e->len) ? 1 : ret ?: -EIO;
-            }
+        } else if (e->len == 0) {
+            e->status = 1;
         } else {
-            if (copy_from_user(dst, phys_to_virt((phys_addr_t)e->addr), e->len))
-                e->status = -EFAULT;
-            else
-                e->status = 1;
+            stage = (u8 *)st->staging_buf + e->offset;
+
+            if (e->flags & 1) {
+                if (!st->target_mm) {
+                    e->status = -ENOTCONN;
+                } else {
+                    int ret = lullaby_gup_read(st->target_mm, e->addr,
+                                               stage, e->len);
+
+                    if (ret < 0) {
+                        e->status = ret;
+                    } else if (ret != (int)e->len) {
+                        e->status = -EIO;
+                    } else if (copy_to_user((u8 __user *)req.buf + e->offset,
+                                            stage, e->len)) {
+                        e->status = -EFAULT;
+                    } else {
+                        e->status = 1;
+                    }
+                }
+            } else {
+                if (copy_to_user((u8 __user *)req.buf + e->offset,
+                                 phys_to_virt((phys_addr_t)e->addr),
+                                 e->len))
+                    e->status = -EFAULT;
+                else
+                    e->status = 1;
+            }
         }
 
-        r->tail = lullaby_ring_next(r->tail, r->mask);
+        r->tail = (r->tail + 1) & r->mask;
         processed++;
     }
 
-    spin_unlock_irqrestore(&r->lock, flags);
-    wake_up_all(&r->wq);
+    mutex_unlock(&r->mutex);
     return processed;
 }
-
-/* ------------------------------------------------------------------ */
-/* mmap for ring buffer (4.14+)                                       */
-/* ------------------------------------------------------------------ */
 
 static vm_fault_t lullaby_mmap_fault(struct vm_fault *vmf)
 {
     struct lullaby_state *st = vmf->vma->vm_file->private_data;
-    struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
+    struct lullaby_ring *r = &st->ring;
+    unsigned long offset = vmf->pgoff << PAGE_SHIFT;
     struct page *page;
-    pgoff_t pgoff = vmf->pgoff;
 
-    if (!adv->ring.enabled || !adv->ring.entries)
+    if (!r->enabled || !r->entries)
         return VM_FAULT_SIGBUS;
 
-    if (pgoff >= adv->ring.size)
+    if (offset >= (unsigned long)r->size * sizeof(struct lullaby_ring_entry))
         return VM_FAULT_SIGBUS;
 
-    page = vmalloc_to_page((char *)adv->ring.entries + pgoff * PAGE_SIZE);
+    page = vmalloc_to_page((char *)r->entries + offset);
     if (!page)
         return VM_FAULT_SIGBUS;
 
@@ -556,64 +596,47 @@ static const struct vm_operations_struct lullaby_vm_ops = {
 static int lullaby_mmap_adv(struct file *filp, struct vm_area_struct *vma)
 {
     struct lullaby_state *st = filp->private_data;
-    struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
 
-    if (!adv->ring.enabled)
+    if (!st || !st->ring.enabled)
         return -ENOTCONN;
 
     vma->vm_ops = &lullaby_vm_ops;
-    vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+#endif
     return 0;
 }
 
+#endif /* >= 5.15 */
+
 /* ------------------------------------------------------------------ */
-/* poll for ring completion (4.14+)                                   */
+/* file operations                                                    */
 /* ------------------------------------------------------------------ */
 
-static __poll_t lullaby_poll_adv(struct file *filp, struct poll_table_struct *wait)
+static ssize_t lullaby_read(struct file *f, char __user *buf, size_t n,
+                            loff_t *pa)
 {
-    struct lullaby_state *st = filp->private_data;
-    struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
-    struct lullaby_ring *r;
-
-    if (!st)
-        return EPOLLERR;
-
-    r = &adv->ring;
-    if (!r->enabled)
-        return EPOLLERR;
-
-    poll_wait(filp, &r->wq, wait);
-
-    if (!LULLABY_RING_EMPTY(r))
-        return EPOLLIN | EPOLLRDNORM;
-
-    return 0;
-}
-
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0) */
-
-/* ------------------------------------------------------------------ */
-/* file operations (common base)                                      */
-/* ------------------------------------------------------------------ */
-
-static ssize_t lullaby_read(struct file *f, char __user *buf, size_t n, loff_t *pa)
-{
+    if (n > LULLABY_MAX_RW)
+        return -EINVAL;
     if (copy_to_user(buf, phys_to_virt((phys_addr_t)*pa), n))
         return -EFAULT;
     *pa += n;
     return n;
 }
 
-static ssize_t lullaby_write(struct file *f, const char __user *buf, size_t n, loff_t *pa)
+static ssize_t lullaby_write(struct file *f, const char __user *buf, size_t n,
+                             loff_t *pa)
 {
+    if (n > LULLABY_MAX_RW)
+        return -EINVAL;
     if (copy_from_user(phys_to_virt((phys_addr_t)*pa), buf, n))
         return -EFAULT;
     *pa += n;
     return n;
 }
 
-static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long lullaby_ioctl(struct file *filp, unsigned int cmd,
+                          unsigned long arg)
 {
     struct lullaby_state *st = filp->private_data;
     void __user *uarg = (void __user *)arg;
@@ -627,55 +650,45 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         struct lullaby_attach_req req;
         struct task_struct *task;
         struct mm_struct *mm;
-        struct pid *pid_struct;
 
         if (copy_from_user(&req, uarg, sizeof(req)))
             return -EFAULT;
 
-        if (st->attached)
+        if (st->target_mm)
             return -EBUSY;
 
         rcu_read_lock();
-        pid_struct = lullaby_find_vpid(req.pid);
-        task = pid_struct ? pid_task(pid_struct, PIDTYPE_PID) : NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+        {
+            struct pid *pid = find_vpid(req.pid);
+
+            task = pid ? pid_task(pid, PIDTYPE_PID) : NULL;
+        }
+#else
+        task = find_task_by_vpid(req.pid);
+#endif
         if (task)
             get_task_struct(task);
         rcu_read_unlock();
 
-        if (!task) {
-            if (pid_struct)
-                put_pid(pid_struct);
+        if (!task)
             return -ESRCH;
-        }
 
         mm = get_task_mm(task);
         put_task_struct(task);
-        if (!mm) {
-            if (pid_struct)
-                put_pid(pid_struct);
+        if (!mm)
             return -ESRCH;
-        }
 
         st->target_mm = mm;
-        st->target_pid_struct = pid_struct;
-        st->attached = true;
-        st->attach_pid = req.pid;
         break;
     }
 
-    case LULLABY_IOC_DETACH: {
+    case LULLABY_IOC_DETACH:
         if (st->target_mm) {
             mmput(st->target_mm);
             st->target_mm = NULL;
         }
-        if (st->target_pid_struct) {
-            put_pid(st->target_pid_struct);
-            st->target_pid_struct = NULL;
-        }
-        st->attached = false;
-        st->attach_pid = 0;
         break;
-    }
 
     case LULLABY_IOC_READ_PHYS:
     case LULLABY_IOC_WRITE_PHYS: {
@@ -684,23 +697,47 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         if (copy_from_user(&req, uarg, sizeof(req)))
             return -EFAULT;
 
-        if (req.flags & 1) {  /* GUP virtual */
+        if (req.len == 0)
+            break;
+        if (req.len > LULLABY_MAX_RW)
+            return -EINVAL;
+
+        if (req.flags & 1) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
             return -ENOTTY;
 #else
             if (!st->target_mm)
                 return -ENOTCONN;
-            if (cmd == LULLABY_IOC_READ_PHYS)
+
+            if (cmd == LULLABY_IOC_READ_PHYS) {
                 ret = lullaby_gup_read(st->target_mm, req.addr,
-                                       (void *)req.buf, req.len);
-            else
-                ret = lullaby_gup_write(st->target_mm, req.addr,
-                                        (const void *)req.buf, req.len);
+                                       st->staging_buf, req.len);
+                if (ret == (int)req.len) {
+                    if (copy_to_user((void __user *)req.buf, st->staging_buf,
+                                     req.len))
+                        ret = -EFAULT;
+                    else
+                        ret = req.len;
+                } else if (ret >= 0) {
+                    ret = -EIO;
+                }
+            } else {
+                if (copy_from_user(st->staging_buf, (void __user *)req.buf,
+                                   req.len)) {
+                    ret = -EFAULT;
+                } else {
+                    ret = lullaby_gup_write(st->target_mm, req.addr,
+                                            st->staging_buf, req.len);
+                    if (ret >= 0 && ret != (int)req.len)
+                        ret = -EIO;
+                }
+            }
 #endif
-        } else {  /* physical */
+        } else {
             if (cmd == LULLABY_IOC_READ_PHYS) {
                 if (copy_to_user((void __user *)req.buf,
-                                 phys_to_virt((phys_addr_t)req.addr), req.len))
+                                 phys_to_virt((phys_addr_t)req.addr),
+                                 req.len))
                     ret = -EFAULT;
                 else
                     ret = req.len;
@@ -717,8 +754,11 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
 
     case LULLABY_IOC_LEGACY_READ: {
         struct lullaby_legacy_rw req;
+
         if (copy_from_user(&req, uarg, sizeof(req)))
             return -EFAULT;
+        if (req.len > LULLABY_MAX_RW)
+            return -EINVAL;
         if (copy_to_user((void __user *)req.buf,
                          phys_to_virt((phys_addr_t)req.offset), req.len))
             ret = -EFAULT;
@@ -729,8 +769,11 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
 
     case LULLABY_IOC_LEGACY_WRITE: {
         struct lullaby_legacy_rw req;
+
         if (copy_from_user(&req, uarg, sizeof(req)))
             return -EFAULT;
+        if (req.len > LULLABY_MAX_RW)
+            return -EINVAL;
         if (copy_from_user(phys_to_virt((phys_addr_t)req.offset),
                            (void __user *)req.buf, req.len))
             ret = -EFAULT;
@@ -739,7 +782,7 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         break;
     }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
     case LULLABY_IOC_READ_SG:
         ret = lullaby_sg_read(st, uarg);
         break;
@@ -753,7 +796,7 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
         break;
 
     case LULLABY_IOC_RING_FLUSH:
-        ret = lullaby_ring_flush(st);
+        ret = lullaby_ring_flush(st, uarg);
         break;
 #endif
 
@@ -776,10 +819,6 @@ static int lullaby_mmap(struct file *filp, struct vm_area_struct *vma)
 }
 #endif
 
-/* ------------------------------------------------------------------ */
-/* release (close)                                                    */
-/* ------------------------------------------------------------------ */
-
 static int lullaby_release(struct inode *inode, struct file *filp)
 {
     struct lullaby_state *st = filp->private_data;
@@ -789,20 +828,15 @@ static int lullaby_release(struct inode *inode, struct file *filp)
             mmput(st->target_mm);
             st->target_mm = NULL;
         }
-        if (st->target_pid_struct) {
-            put_pid(st->target_pid_struct);
-            st->target_pid_struct = NULL;
-        }
         if (st->staging_buf) {
             vfree(st->staging_buf);
             st->staging_buf = NULL;
         }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-        struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
-        if (adv->ring.entries) {
-            vfree(adv->ring.entries);
-            adv->ring.entries = NULL;
-            adv->ring.enabled = false;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+        if (st->ring.entries) {
+            vfree(st->ring.entries);
+            st->ring.entries = NULL;
+            st->ring.enabled = false;
         }
 #endif
         kfree(st);
@@ -811,60 +845,41 @@ static int lullaby_release(struct inode *inode, struct file *filp)
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* open                                                               */
-/* ------------------------------------------------------------------ */
-
 static int lullaby_open(struct inode *inode, struct file *filp)
 {
     struct lullaby_state *st;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-    st = kzalloc(sizeof(struct lullaby_adv_state), GFP_KERNEL);
-#else
     st = kzalloc(sizeof(*st), GFP_KERNEL);
-#endif
     if (!st)
         return -ENOMEM;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
     st->staging_buf = vmalloc(LULLABY_STAGING_SIZE);
     if (!st->staging_buf) {
         kfree(st);
         return -ENOMEM;
     }
     st->staging_size = LULLABY_STAGING_SIZE;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-    struct lullaby_adv_state *adv = (struct lullaby_adv_state *)st;
-    mutex_init(&adv->ring_mutex);
+    mutex_init(&st->ring.mutex);
 #endif
 
     filp->private_data = st;
     return 0;
 }
 
-/* full fops with all callbacks */
-static const struct file_operations lullaby_fops_full = {
+static const struct file_operations lullaby_fops = {
     .owner = THIS_MODULE,
-    .read  = lullaby_read,
+    .read = lullaby_read,
     .write = lullaby_write,
     .llseek = default_llseek,
     .unlocked_ioctl = lullaby_ioctl,
     .mmap = lullaby_mmap,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-    .poll = lullaby_poll_adv,
-#endif
     .open = lullaby_open,
     .release = lullaby_release,
 };
 
-int lullaby_init(void);
-void lullaby_exit(void);
-
-int lullaby_init(void) { return 0; }
-void lullaby_exit(void) { }
-
 /* ------------------------------------------------------------------ */
-/* standalone loader (same scheme as the monolithic loader, 1 driver) */
+/* standalone loader                                                  */
 /* ------------------------------------------------------------------ */
 
 static dev_t lullaby_devno;
@@ -880,13 +895,10 @@ static int __init lullaby_module_init(void)
 {
     int ret;
 
-    ret = lullaby_init();
+    ret = alloc_chrdev_region(&lullaby_devno, 0, LULLABY_NDEV,
+                              LULLABY_CLASS_NAME);
     if (ret)
         return ret;
-
-    ret = alloc_chrdev_region(&lullaby_devno, 0, LULLABY_NDEV, LULLABY_CLASS_NAME);
-    if (ret)
-        goto err_lullaby;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
     lullaby_class = class_create(LULLABY_CLASS_NAME);
@@ -899,7 +911,7 @@ static int __init lullaby_module_init(void)
         goto err_region;
     }
 
-    cdev_init(&lullaby_cdev, &lullaby_fops_full);
+    cdev_init(&lullaby_cdev, &lullaby_fops);
     lullaby_cdev.owner = THIS_MODULE;
 
     ret = cdev_add(&lullaby_cdev, lullaby_devno, LULLABY_NDEV);
@@ -914,11 +926,8 @@ static int __init lullaby_module_init(void)
         goto err_cdev;
     }
 
-    pr_info(LULLABY_NAME ": -> /dev/" LULLABY_DEVICE_FMT, dev_base);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-    pr_cont(" (GUP, SG, ring)");
-#endif
-    pr_cont("\n");
+    pr_info(LULLABY_NAME ": -> /dev/" LULLABY_DEVICE_FMT
+            " (GUP/SG/ring on 5.15+)\n", dev_base);
     return 0;
 
 err_cdev:
@@ -928,8 +937,6 @@ err_class:
     lullaby_class = NULL;
 err_region:
     unregister_chrdev_region(lullaby_devno, LULLABY_NDEV);
-err_lullaby:
-    lullaby_exit();
     return ret;
 }
 
@@ -945,7 +952,6 @@ static void __exit lullaby_module_exit(void)
         lullaby_class = NULL;
     }
     unregister_chrdev_region(lullaby_devno, LULLABY_NDEV);
-    lullaby_exit();
 
     pr_info(LULLABY_NAME ": unloaded\n");
 }

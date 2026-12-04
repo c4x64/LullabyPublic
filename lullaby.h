@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,7 +25,7 @@ extern "C" {
 #define LULLABY_IOC_READ_SG     _IOWR(LULLABY_MAGIC, 0x05, struct lullaby_sg_req)
 #define LULLABY_IOC_WRITE_SG    _IOWR(LULLABY_MAGIC, 0x06, struct lullaby_sg_req)
 #define LULLABY_IOC_RING_SETUP  _IOW(LULLABY_MAGIC, 0x07, struct lullaby_ring_req)
-#define LULLABY_IOC_RING_FLUSH  _IO (LULLABY_MAGIC, 0x08)
+#define LULLABY_IOC_RING_FLUSH  _IOW(LULLABY_MAGIC, 0x08, struct lullaby_ring_flush_req)
 
 /* legacy physical read/write (file offset = physical address) */
 #define LULLABY_IOC_LEGACY_READ  _IOWR(LULLABY_MAGIC, 0x10, struct lullaby_legacy_rw)
@@ -74,6 +75,13 @@ struct lullaby_ring_req {
     uint32_t reserved[5];
 };
 
+struct lullaby_ring_flush_req {
+    uint64_t buf;                 /* userspace data buffer */
+    uint32_t count;               /* entries submitted since last flush */
+    uint32_t flags;
+    uint32_t reserved[4];
+};
+
 /* ring buffer entry (shared memory layout) */
 struct lullaby_ring_entry {
     uint64_t addr;      /* virtual address in target (GUP) or physical */
@@ -89,6 +97,8 @@ struct lullaby_ring_entry {
 
 #define LULLABY_DEFAULT_DEVICE "/dev/device0000"
 #define LULLABY_STAGING_SIZE (4 * 1024 * 1024)  /* 4 MiB per fd */
+#define LULLABY_MAX_SG_ENTRIES 256
+#define LULLABY_PAGE_SIZE 4096
 
 /* ------------------------------------------------------------------ */
 /* Low-level API                                                      */
@@ -224,9 +234,9 @@ static inline uint32_t lullaby_fill_sg_virt(struct lullaby_sg_entry *entries,
 {
     uint32_t count = 0;
     while (len > 0) {
-        uint64_t page_addr = vaddr & ~0xFFFull;
-        uint32_t offset = vaddr & 0xFFFu;
-        size_t chunk = len < (4096 - offset) ? len : (4096 - offset);
+        uint32_t offset = vaddr & (LULLABY_PAGE_SIZE - 1);
+        size_t chunk = len < (LULLABY_PAGE_SIZE - offset)
+                           ? len : (LULLABY_PAGE_SIZE - offset);
 
         entries[count].addr = vaddr;
         entries[count].offset = base_offset;
@@ -255,9 +265,15 @@ static inline int lullaby_ring_setup(int fd, uint32_t ring_size)
     return ioctl(fd, LULLABY_IOC_RING_SETUP, &req);
 }
 
-static inline int lullaby_ring_flush(int fd)
+static inline int lullaby_ring_flush(int fd, uint32_t count, void *buf)
 {
-    return ioctl(fd, LULLABY_IOC_RING_FLUSH, NULL);
+    struct lullaby_ring_flush_req req = {
+        .buf = (uint64_t)(uintptr_t)buf,
+        .count = count,
+        .flags = 0,
+    };
+    /* returns the number of entries processed, or a negative errno */
+    return ioctl(fd, LULLABY_IOC_RING_FLUSH, &req);
 }
 
 static inline struct lullaby_ring_entry *lullaby_ring_mmap(int fd, uint32_t ring_size)
@@ -273,25 +289,34 @@ static inline void lullaby_ring_munmap(struct lullaby_ring_entry *ring, uint32_t
         munmap(ring, ring_size * sizeof(struct lullaby_ring_entry));
 }
 
-/* submit read request to ring (caller must ensure space) */
+/*
+ * Queue one read.  head is the userspace write cursor; tail is the kernel
+ * cursor returned by previous flushes (processed counts).  There is always
+ * one empty slot so head == tail means empty.
+ */
 static inline int lullaby_ring_submit_read(struct lullaby_ring_entry *ring,
-                                           uint32_t ring_mask,
-                                           uint32_t *head,
-                                           uint64_t vaddr, uint32_t offset, uint32_t len,
-                                           uint32_t flags)
+                                           uint32_t ring_size,
+                                           uint32_t *head, uint32_t tail,
+                                           uint64_t vaddr, uint32_t offset,
+                                           uint32_t len, uint32_t flags)
 {
-    uint32_t next = (*head + 1) & ring_mask;
-    if (next == (ring[*head & ring_mask].status == 0 ? *head : (*head & ring_mask)))
-        return -EAGAIN;  /* full */
+    uint32_t mask;
+    struct lullaby_ring_entry *e;
 
-    struct lullaby_ring_entry *e = &ring[*head & ring_mask];
+    if (ring_size < 2 || (ring_size & (ring_size - 1)))
+        return -EINVAL;
+    if (*head - tail >= ring_size - 1)
+        return -EAGAIN;
+
+    mask = ring_size - 1;
+    e = &ring[*head & mask];
     e->addr = vaddr;
     e->offset = offset;
     e->len = len;
     e->flags = flags;
     e->status = 0;  /* pending */
-
-    *head = next;
+    __sync_synchronize();
+    (*head)++;
     return 0;
 }
 
