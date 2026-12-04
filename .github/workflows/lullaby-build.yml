@@ -51,6 +51,9 @@ jobs:
           /tmp/lullaby_read >/tmp/lullaby_usage.txt 2>&1 || test $? -eq 2
           grep -qi 'usage:' /tmp/lullaby_usage.txt
 
+      - name: Test launcher selection
+        run: sh scripts/test-launcher.sh
+
       - name: Upload lullaby artifact
         uses: actions/upload-artifact@v4
         with:
