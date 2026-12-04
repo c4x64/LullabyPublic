@@ -140,6 +140,7 @@ struct lullaby_ring_entry {
     __u32 len;
     __u32 flags;
     __u32 status;    /* 0 = pending, 1 = done, negative errno */
+    __u32 reserved;  /* keeps sizeof() == 32 on 32- and 64-bit */
 };
 
 struct lullaby_ring {
@@ -442,11 +443,7 @@ static int lullaby_sg_write(struct lullaby_state *st,
                 break;
             }
         } else {
-            if (copy_from_user(phys_to_virt((phys_addr_t)e->addr), stage,
-                               e->len)) {
-                ret = -EFAULT;
-                break;
-            }
+            memcpy(phys_to_virt((phys_addr_t)e->addr), stage, e->len);
         }
     }
 
@@ -468,6 +465,11 @@ static int lullaby_ring_setup(struct lullaby_state *st,
 
     if (copy_from_user(&req, ureq, sizeof(req)))
         return -EFAULT;
+
+    BUILD_BUG_ON(sizeof(struct lullaby_ring_entry) != 32);
+
+    if (req.entry_size != sizeof(struct lullaby_ring_entry))
+        return -EINVAL;
 
     if (req.ring_size < 2 || (req.ring_size & (req.ring_size - 1)) ||
         req.ring_size > LULLABY_MAX_RING_ENTRIES)
