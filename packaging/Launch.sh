@@ -15,8 +15,14 @@ MANIFEST="$DIR/manifest.txt"
 RELEASE=$(uname -r)
 MACHINE=$(uname -m)
 BASE=${RELEASE%%-*}
+BASE=${BASE%+}
 SERIES=${BASE%.*}
 CURPATCH=${BASE##*.}
+# A dirty kernel reports a trailing "+" (e.g. 4.14.186+); strip anything
+# non-numeric so the nearest-patch arithmetic cannot abort the launcher.
+case "$CURPATCH" in
+    ''|*[!0-9]*) CURPATCH= ;;
+esac
 
 TMP="${TMPDIR:-/data/local/tmp}/lullaby-launch.$$"
 if ! ( : > "$TMP" ) 2>/dev/null; then
@@ -83,26 +89,28 @@ while IFS='|' read -r rel file kind vm; do
 done < "$MANIFEST"
 
 # 3. nearest patch in the same series, e.g. 4.14.180/4.14.190 for 4.14.186
-BEST_FILE=
-BEST_DIFF=999999
-BEST_PATCH=
-while IFS='|' read -r rel file kind vm; do
-    case "$rel" in ''|'#'*) continue ;; esac
-    [ "$kind" = "nongki" ] || continue
-    relbase=${rel%%-*}
-    [ "${relbase%.*}" = "$SERIES" ] || continue
-    patch=${relbase##*.}
-    case "$patch" in ''|*[!0-9]*) continue ;; esac
-    diff=$((patch - CURPATCH))
-    [ "$diff" -lt 0 ] && diff=$((-diff))
-    if [ "$diff" -lt "$BEST_DIFF" ]; then
-        BEST_DIFF=$diff
-        BEST_FILE=$file
-        BEST_PATCH=$relbase
+if [ -n "$CURPATCH" ]; then
+    BEST_FILE=
+    BEST_DIFF=999999
+    BEST_PATCH=
+    while IFS='|' read -r rel file kind vm; do
+        case "$rel" in ''|'#'*) continue ;; esac
+        [ "$kind" = "nongki" ] || continue
+        relbase=${rel%%-*}
+        [ "${relbase%.*}" = "$SERIES" ] || continue
+        patch=${relbase##*.}
+        case "$patch" in ''|*[!0-9]*) continue ;; esac
+        diff=$((patch - CURPATCH))
+        [ "$diff" -lt 0 ] && diff=$((-diff))
+        if [ "$diff" -lt "$BEST_DIFF" ]; then
+            BEST_DIFF=$diff
+            BEST_FILE=$file
+            BEST_PATCH=$relbase
+        fi
+    done < "$MANIFEST"
+    if [ -n "$BEST_FILE" ]; then
+        add_candidate "$BEST_FILE" "nearest $SERIES patch $BEST_PATCH ($BEST_DIFF away)"
     fi
-done < "$MANIFEST"
-if [ -n "$BEST_FILE" ]; then
-    add_candidate "$BEST_FILE" "nearest $SERIES patch $BEST_PATCH ($BEST_DIFF away)"
 fi
 
 # 4. Android GKI build for the same series, e.g. 5.10-gki
