@@ -265,30 +265,63 @@ static int lullaby_gup_read(struct mm_struct *mm, u64 vaddr, void *kbuf,
                             size_t len)
 {
     unsigned long addr = (unsigned long)vaddr;
+    unsigned long offset = addr & ~PAGE_MASK;
+    unsigned long first_page = addr & PAGE_MASK;
+    unsigned long npages;
+    unsigned long nr_pinned;
+    long got;
+    unsigned long i;
+    struct page **pages;
+    struct page *page_storage;
     size_t done = 0;
 
-    while (done < len) {
-        unsigned long page_addr = addr & PAGE_MASK;
-        unsigned long offset = addr & ~PAGE_MASK;
-        size_t chunk = min(len - done, (size_t)PAGE_SIZE - offset);
-        struct page *page;
+    if (len == 0)
+        return 0;
+
+    /* One get_user_pages_remote() call for the whole contiguous range. */
+    npages = ((offset + len) + PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+    if (npages == 1) {
+        pages = &page_storage;
+    } else {
+        pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
+        if (!pages)
+            return -ENOMEM;
+    }
+
+    got = lullaby_get_user_pages(mm, first_page, npages,
+                                 LULLABY_GUP_READ_FLAGS, pages, NULL);
+    if (got <= 0) {
+        int err = got ? (int)got : -EFAULT;
+
+        if (npages != 1)
+            kvfree(pages);
+        return err;
+    }
+    nr_pinned = (unsigned long)got;
+
+    for (i = 0; i < nr_pinned; i++) {
+        unsigned long page_off = (i == 0) ? offset : 0;
+        size_t chunk;
         void *kva;
-        long ret;
 
-        ret = lullaby_get_user_pages(mm, page_addr, 1,
-                                     LULLABY_GUP_READ_FLAGS, &page, NULL);
-        if (ret <= 0)
-            return ret ? (int)ret : -EFAULT;
-
-        kva = lullaby_kmap_page(page);
-        memcpy((u8 *)kbuf + done, (u8 *)kva + offset, chunk);
-        lullaby_kunmap_page(page);
-        put_page(page);
-
-        addr += chunk;
+        if (done >= len)
+            break;
+        chunk = min(len - done, (size_t)PAGE_SIZE - page_off);
+        kva = lullaby_kmap_page(pages[i]);
+        memcpy((u8 *)kbuf + done, (u8 *)kva + page_off, chunk);
+        lullaby_kunmap_page(pages[i]);
         done += chunk;
     }
 
+    for (i = 0; i < nr_pinned; i++)
+        put_page(pages[i]);
+
+    if (npages != 1)
+        kvfree(pages);
+
+    if (nr_pinned < npages || done < len)
+        return -EFAULT;
     return (int)done;
 }
 
@@ -296,31 +329,64 @@ static int lullaby_gup_write(struct mm_struct *mm, u64 vaddr,
                              const void *kbuf, size_t len)
 {
     unsigned long addr = (unsigned long)vaddr;
+    unsigned long offset = addr & ~PAGE_MASK;
+    unsigned long first_page = addr & PAGE_MASK;
+    unsigned long npages;
+    unsigned long nr_pinned;
+    long got;
+    unsigned long i;
+    struct page **pages;
+    struct page *page_storage;
     size_t done = 0;
 
-    while (done < len) {
-        unsigned long page_addr = addr & PAGE_MASK;
-        unsigned long offset = addr & ~PAGE_MASK;
-        size_t chunk = min(len - done, (size_t)PAGE_SIZE - offset);
-        struct page *page;
+    if (len == 0)
+        return 0;
+
+    /* One get_user_pages_remote() call for the whole contiguous range. */
+    npages = ((offset + len) + PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+    if (npages == 1) {
+        pages = &page_storage;
+    } else {
+        pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
+        if (!pages)
+            return -ENOMEM;
+    }
+
+    got = lullaby_get_user_pages(mm, first_page, npages,
+                                 LULLABY_GUP_WRITE_FLAGS, pages, NULL);
+    if (got <= 0) {
+        int err = got ? (int)got : -EFAULT;
+
+        if (npages != 1)
+            kvfree(pages);
+        return err;
+    }
+    nr_pinned = (unsigned long)got;
+
+    for (i = 0; i < nr_pinned; i++) {
+        unsigned long page_off = (i == 0) ? offset : 0;
+        size_t chunk;
         void *kva;
-        long ret;
 
-        ret = lullaby_get_user_pages(mm, page_addr, 1,
-                                     LULLABY_GUP_WRITE_FLAGS, &page, NULL);
-        if (ret <= 0)
-            return ret ? (int)ret : -EFAULT;
-
-        kva = lullaby_kmap_page(page);
-        memcpy((u8 *)kva + offset, (const u8 *)kbuf + done, chunk);
-        lullaby_kunmap_page(page);
-        set_page_dirty_lock(page);
-        put_page(page);
-
-        addr += chunk;
+        if (done >= len)
+            break;
+        chunk = min(len - done, (size_t)PAGE_SIZE - page_off);
+        kva = lullaby_kmap_page(pages[i]);
+        memcpy((u8 *)kva + page_off, (const u8 *)kbuf + done, chunk);
+        lullaby_kunmap_page(pages[i]);
+        set_page_dirty_lock(pages[i]);
         done += chunk;
     }
 
+    for (i = 0; i < nr_pinned; i++)
+        put_page(pages[i]);
+
+    if (npages != 1)
+        kvfree(pages);
+
+    if (nr_pinned < npages || done < len)
+        return -EFAULT;
     return (int)done;
 }
 
