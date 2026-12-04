@@ -159,7 +159,13 @@ int main(int argc, char **argv)
                 int done = lullaby_ring_flush(fd, batch, buf);
                 if (done < 0) { ret = done; break; }
                 if (done != (int)batch) { ret = -EIO; break; }
+                uint32_t start = tail;
                 tail += done;
+                for (uint32_t j = 0; j < (uint32_t)done; j++) {
+                    int status = ring[(start + j) & (ring_size - 1)].status;
+                    if (status < 0) { ret = status; break; }
+                }
+                if (ret < 0) break;
                 submitted += batch;
             }
             free(entries);

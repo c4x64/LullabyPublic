@@ -39,7 +39,7 @@ driver ABI directly with multiple access modes:
 | **Physical (legacy)** | `pread`/`pwrite` at file offset = physical address | Simple RAM dump, no target PID |
 | **GUP virtual** | `ioctl(LULLABY_IOC_READ_PHYS, flags=1)` | Read target process virtual address via `get_user_pages_remote` |
 | **Scatter-gather** | `ioctl(LULLABY_IOC_READ_SG)` | Batch many page-split reads in one kernel transition |
-| **Ring buffer** | `mmap` + `ioctl(LULLABY_IOC_RING_FLUSH)` | Zero-copy high-throughput for frame-rate reads (ESP, etc.) |
+| **Ring buffer** | `mmap` + `ioctl(LULLABY_IOC_RING_FLUSH)` | Batched high-throughput for frame-rate reads (ESP, etc.) |
 
 ### Basic physical (legacy)
 
@@ -92,8 +92,10 @@ for (each player) {
 }
 
 int done = lullaby_ring_flush(fd, head - tail, buf);  /* one ioctl */
-if (done > 0)
-    tail += done;                        /* results are in buf at each offset */
+if (done > 0) {
+    /* results are in buf at each offset; check ring[].status for errors */
+    tail += done;
+}
 lullaby_ring_munmap(ring, 1024);
 ```
 
