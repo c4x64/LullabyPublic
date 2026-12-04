@@ -11,8 +11,12 @@
  * Access modes:
  *   - legacy physical read/write: file offset = absolute physical address
  *     (all kernels)
- *   - GUP virtual read/write, scatter-gather, mmap ring buffer
- *     (5.15+; older kernels get -ENOTTY for these ioctls)
+ *   - scatter-gather (physical entries) 4.14+; mmap ring buffer 5.15+
+ *   - GUP virtual read/write and virtual scatter-gather entries (5.15+;
+ *     older kernels get -ENOTTY/-ENOSYS for the virtual path only)
+ *
+ * Physical SG deliberately does not depend on GUP: it is the fast path the
+ * userspace client uses after resolving pages through /proc/<pid>/pagemap.
  *
  * No other drivers: nothing besides lullaby_fops is registered.
  */
@@ -130,7 +134,13 @@ struct lullaby_ring_flush_req {
 #define LULLABY_STAGING_SIZE (4 * 1024 * 1024)  /* 4 MiB per open fd */
 #define LULLABY_MAX_RW       LULLABY_STAGING_SIZE
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+/*
+ * Scatter-gather entries are pure data structures.  Physical scatter-gather
+ * needs no GUP, so it is available on every 4.14+ kernel; only virtual
+ * (GUP) entries require 5.15+.  The ring buffer itself is built on 5.15+;
+ * its types are kept here harmless on 4.14.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
 #define LULLABY_MAX_SG_ENTRIES   256
 #define LULLABY_MAX_RING_ENTRIES (1 << 20)
 
@@ -164,7 +174,7 @@ struct lullaby_state {
     struct mm_struct *target_mm;  /* pinned by attach, NULL when detached */
     void *staging_buf;
     size_t staging_size;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
     struct lullaby_ring ring;
 #endif
 };
@@ -314,8 +324,28 @@ static int lullaby_gup_write(struct mm_struct *mm, u64 vaddr,
     return (int)done;
 }
 
+#else /* < 5.15: virtual (GUP) entries unsupported, physical SG still works */
+
+static inline int lullaby_gup_read(struct mm_struct *mm, u64 vaddr, void *kbuf,
+                            size_t len)
+{
+    (void)mm; (void)vaddr; (void)kbuf; (void)len;
+    return -ENOSYS;
+}
+
+static inline int lullaby_gup_write(struct mm_struct *mm, u64 vaddr,
+                             const void *kbuf, size_t len)
+{
+    (void)mm; (void)vaddr; (void)kbuf; (void)len;
+    return -ENOSYS;
+}
+
+#endif /* >= 5.15 */
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+
 /* ------------------------------------------------------------------ */
-/* Scatter-gather (5.15+)                                             */
+/* Scatter-gather / ring (SG: 4.14+; ring: 5.15+)                     */
 /* ------------------------------------------------------------------ */
 
 static int lullaby_sg_read(struct lullaby_state *st,
@@ -450,6 +480,10 @@ static int lullaby_sg_write(struct lullaby_state *st,
     kfree(entries);
     return ret < 0 ? ret : 0;
 }
+
+#endif /* >= 4.14 */
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
 
 /* ------------------------------------------------------------------ */
 /* Ring buffer (5.15+)                                                */
@@ -784,7 +818,7 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd,
         break;
     }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
     case LULLABY_IOC_READ_SG:
         ret = lullaby_sg_read(st, uarg);
         break;
@@ -792,7 +826,9 @@ static long lullaby_ioctl(struct file *filp, unsigned int cmd,
     case LULLABY_IOC_WRITE_SG:
         ret = lullaby_sg_write(st, uarg);
         break;
+#endif
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
     case LULLABY_IOC_RING_SETUP:
         ret = lullaby_ring_setup(st, uarg);
         break;
@@ -855,13 +891,16 @@ static int lullaby_open(struct inode *inode, struct file *filp)
     if (!st)
         return -ENOMEM;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
     st->staging_buf = vmalloc(LULLABY_STAGING_SIZE);
     if (!st->staging_buf) {
         kfree(st);
         return -ENOMEM;
     }
     st->staging_size = LULLABY_STAGING_SIZE;
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
     mutex_init(&st->ring.mutex);
 #endif
 
