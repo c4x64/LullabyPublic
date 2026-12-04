@@ -89,23 +89,23 @@ if [ ! -d "$KERNEL_SRC/.git" ]; then
     case "$KIND" in
         gki)
             log "cloning Android common kernel $REF"
-            git clone --depth 1 --single-branch --branch "$REF" \
+            timeout 600 git clone --depth 1 --single-branch --branch "$REF" \
                 https://github.com/aosp-mirror/kernel_common.git "$KERNEL_SRC"
             ;;
         f22)
             log "cloning Samsung Exynos 850 kernel $REF"
-            git clone --depth 1 --single-branch --branch "$REF" \
+            timeout 600 git clone --depth 1 --single-branch --branch "$REF" \
                 https://github.com/SamsungOpenSource/kernel-exynos850.git \
                 "$KERNEL_SRC" 2>/dev/null || {
                 log "Samsung tree unavailable, falling back to stable v4.14.186"
-                git clone --depth 1 --single-branch --branch v4.14.186 \
+                timeout 600 git clone --depth 1 --single-branch --branch v4.14.186 \
                     https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
                     "$KERNEL_SRC"
             }
             ;;
         *)
             log "cloning stable kernel $REF"
-            git clone --depth 1 --single-branch --branch "$REF" \
+            timeout 600 git clone --depth 1 --single-branch --branch "$REF" \
                 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
                 "$KERNEL_SRC"
             ;;
